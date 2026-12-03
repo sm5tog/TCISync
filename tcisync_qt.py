@@ -300,6 +300,8 @@ class Cockpit(QWidget):
         self.bridge = TciBridge(self.links, self._bridge_mapping, log=self._bridge_log,
                                 port=int(bridge_cfg.get("port", BRIDGE_DEFAULT_PORT)),
                                 echo_guard=self.sync.ignore_echo)
+        self.bridge.tx_audio_blocked = lambda: self.router.voice_keyer.active
+        self.router.audio_in_use = lambda k, r: self.bridge.running and self.bridge.audio_cell_in_use(k, r)
         self._bridge_shown = False
         self._bridge_btn_cache = {}
         if bridge_cfg.get("enabled"):
@@ -1365,6 +1367,30 @@ class Cockpit(QWidget):
         param = QLineEdit("" if cur_param in (None, "") else str(cur_param))
         param.setFixedWidth(120)
         form.addRow("Parameter", param)
+        voice = QLineEdit(entry.get("voice", "") or "")
+        voice.setMinimumWidth(260)
+        voice.setPlaceholderText("used in SSB/AM/FM")
+
+        def browse_voice():
+            from PySide6.QtWidgets import QFileDialog
+            start = voice.text().strip() or os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice")
+            path, _ = QFileDialog.getOpenFileName(pop, "Voice file", start, "Wav files (*.wav)")
+            if path:
+                voice.setText(path)
+
+        voice_row = QHBoxLayout()
+        voice_row.addWidget(voice)
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(browse_voice)
+        voice_row.addWidget(browse)
+        form.addRow("Voice file (wav)", voice_row)
+
+        def sync_voice_row():
+            on = label_to_id.get(combo.currentText()) == "cw_macro"
+            voice.setEnabled(on)
+            browse.setEnabled(on)
+        combo.currentTextChanged.connect(lambda _t: sync_voice_row())
+        sync_voice_row()
 
         def on_ok():
             func = label_to_id.get(combo.currentText(), "unused")
@@ -1372,6 +1398,9 @@ class Cockpit(QWidget):
             param_raw = param.text().strip()
             if param_raw:
                 item["param"] = param_raw
+            voice_raw = voice.text().strip()
+            if func == "cw_macro" and voice_raw:
+                item["voice"] = voice_raw
             self.router.panel_map[key] = item
             d = load_settings()
             pm = d.get("panel_map", {})

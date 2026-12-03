@@ -70,6 +70,12 @@ class TciBridge:
         self.watchdog_tick_s = AUDIO_WATCHDOG_TICK_S
         self._watchdog_stop = threading.Event()
         self._watchdog_restarts = 0     # antal omstarter i rad utan att ljud kommit (för att inte fylla loggen)
+        self.tx_audio_blocked = lambda: False   # sätts av Cockpit: True medan ett röstmakro sänder
+
+    def audio_cell_in_use(self, radio_key, rx):
+        """True om bron har audio_start för den mottagaren (röstmakrot ska då inte skicka AUDIO_STOP)."""
+        with self._lock:
+            return (radio_key, rx) in self._audio_cells
 
     # ----- livscykel -----------------------------------------------------------
     def start(self):
@@ -448,6 +454,8 @@ class TciBridge:
     def _on_client_binary(self, data):
         if frames.stream_type(data) != frames.TX_AUDIO_STREAM:
             return
+        if self.tx_audio_blocked():
+            return      # ett röstmakro sänder, klientens (tysta) TX-ljud får inte blandas in
         with self._lock:
             m = self._map()
         timing = self._tx_timing

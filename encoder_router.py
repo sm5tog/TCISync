@@ -25,6 +25,10 @@ import time
 
 from cw_keyer import DEFAULT_CW_SETTINGS, IambicKeyer, MacroKeyer, StraightKeyer
 from sidetone import Sidetone
+from voice_keyer import VoiceKeyer
+
+VOICE_MODES = {"LSB", "USB", "AM", "SAM", "DSB", "NFM", "FM", "WFM"}
+DIGITAL_MODES = {"DIGL", "DIGU", "DRM", "SPEC"}
 from panel_functions import DEFAULT_PANEL_MAP, DEFAULT_LED_MAP, DEFAULT_BACKLIGHT
 
 
@@ -109,6 +113,11 @@ class EncoderRouter:
             gap_pct=cw.get("gap_pct"),
             break_in_ms=cw.get("break_in_ms"),
             ptt_cw_delay_ms=cw.get("ptt_cw_delay_ms"))
+        self.voice_keyer = VoiceKeyer(
+            links, self._voice_target, log=self._log,
+            audio_in_use=lambda k, r: self.audio_in_use(k, r),
+            monitor=self.sidetone)
+        self.audio_in_use = lambda _k, _r: False   # sätts av Cockpit (WSJT-brons ljudceller)
         self.key_type = cw.get("key_type", "paddle")
         if self.key_type == "straight":
             self.keyer = StraightKeyer(
@@ -133,6 +142,7 @@ class EncoderRouter:
                 ptt_cw_delay_ms=cw.get("ptt_cw_delay_ms"))
 
     def stop(self):
+        self.voice_keyer.stop()
         self.macro_keyer.stop()
         self.keyer.stop()
         self.sidetone.stop()
@@ -353,7 +363,7 @@ class EncoderRouter:
         if func == "tune":
             return self._toggle_tune()
         if func == "cw_macro":
-            self._send_macro_text(param or "")
+            self.play_macro(param or "", entry.get("voice") or "")
             return False
         if func == "wpm_preset":
             return self._set_wpm(int(param) if param else WPM_PRESET)
@@ -594,6 +604,30 @@ class EncoderRouter:
             self._send(radio.key, "VOLUME:-60;")
             self._log("Volume mute: %s" % radio.name)
         return True
+
+    def play_macro(self, text, voice):
+        """Ett makro, valt efter sändcellens mode: CW-texten i CW, wav-filen i
+        LSB/USB/AM/FM, ingenting i digitala moder. Enda ingången för makron, så att
+        F-tangenter och styrgränssnittet kan anropa samma sak (v0.27.0)."""
+        if self.voice_keyer.active:
+            self.voice_keyer.abort()      # nytt tryck under uppspelning = stopp
+            return
+        radio = self.station.tx_radio()
+        rxi = self.station.tx[1]
+        mode = (radio.rx[rxi].mode or "").upper() if rxi < radio.rx_count else ""
+        if mode in VOICE_MODES:
+            if voice:
+                self.voice_keyer.play(voice)
+            else:
+                self._log("Macro: no voice file for this button (%s)" % mode)
+        elif mode in DIGITAL_MODES:
+            self._log("Macro: not used in %s" % mode)
+        elif text:
+            self._send_macro_text(text)
+
+    def _voice_target(self):
+        radio = self.station.tx_radio()
+        return radio.key, self.station.tx[1], radio.name
 
     def _send_macro_text(self, text):
         """Makrot nycklas av MacroKeyer (KEYER per element + lokal sidoton), inte

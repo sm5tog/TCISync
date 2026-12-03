@@ -33,7 +33,7 @@ FREQ_HZ = 600
 RAMP_MS = 7          # matchar Jonnys ExpertSDR3-profil (Ramp 7ms)
 SAMPLE_RATE = 44100
 VOLUME = 0.35         # av max 1.0, lagom nivå i headset - default, se Sidetone.volume
-BLOCKSIZE = 64        # ~1.45ms/block vid 44100Hz - PortAudios eget val (blocksize=0)
+BLOCKSIZE = 64       # ~1.45ms/block vid 44100Hz - PortAudios eget val (blocksize=0)
                       # gav 441 (10ms), vilket mätt gav upp till 12ms slumpmässig
                       # fördröjning mellan on()/off() och att ljudtråden märkte det
 
@@ -96,6 +96,8 @@ class Sidetone:
         self._target = 0.0
         self._stream = None
         self._buf = np.empty(BLOCKSIZE, dtype=np.float32)   # återanvänd - ingen allokering per callback
+        self._clip = None      # röstmakrots medhörning (float32 i self._sr), se play_samples
+        self._clip_pos = 0
         self._sr = SAMPLE_RATE
         dev = _low_latency_output_device(output_name)
         # WASAPI i delat läge kräver enhetens EGEN mix-frekvens. Anta inte 44100 -
@@ -140,6 +142,19 @@ class Sidetone:
         "fire and forget"-ton av given längd."""
         self.on()
         threading.Timer(duration_ms / 1000.0, self.off).start()
+
+    def play_samples(self, samples, rate):
+        """Lokal medhörning av ett röstmakro: monoljudet blandas in i samma ström
+        som sidotonen, med samma volym (self.volume). Ersätter ett pågående klipp."""
+        from voice_keyer import resample
+        clip = resample(np.asarray(samples, dtype=np.float32), rate, self._sr)
+        with self._lock:
+            self._clip = clip
+            self._clip_pos = 0
+
+    def stop_samples(self):
+        with self._lock:
+            self._clip = None
 
     def reconfigure(self, freq_hz=None, ramp_ms=None, volume=None):
         if freq_hz is not None:
@@ -192,3 +207,13 @@ class Sidetone:
         with self._lock:
             self._amp = new_amp
             self._phase = new_phase
+            clip = self._clip
+            pos = self._clip_pos
+            if clip is not None:
+                self._clip_pos = pos + frames
+                if pos + frames >= len(clip):
+                    self._clip = None
+        if clip is not None:
+            part = clip[pos:pos + frames]
+            outdata[:len(part), 0] += part * self.volume
+            np.clip(outdata, -1.0, 1.0, out=outdata)

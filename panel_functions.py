@@ -16,7 +16,9 @@ not labeled with a name that happens to describe something else.
 
 FUNCTION_CATALOG = {
     "unused":              {"label": "Unused"},
-    "cw_macro":            {"label": "CW macro", "param": "text", "param_default": ""},
+    # CW text in CW, the optional "voice" wav file in SSB/AM/FM (EncoderRouter.play_macro).
+    # The id stays "cw_macro" so that saved button mappings keep working.
+    "cw_macro":            {"label": "Macro (CW/voice)", "param": "text", "param_default": ""},
     "tune":                {"label": "TUNE (toggle transmit)"},
     "toggle_listen_both":  {"label": "Toggle TX+RX listening"},
     "toggle_listen_tx":    {"label": "Temporary TX listening (on/off)"},
