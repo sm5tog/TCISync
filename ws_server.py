@@ -11,6 +11,7 @@ meddelanden, ping/pong, close. Servern skickar aldrig maskade ramar (krav i RFC 
 """
 
 import base64
+import collections
 import hashlib
 import socket
 import struct
@@ -19,13 +20,29 @@ import threading
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 OP_CONT, OP_TEXT, OP_BIN, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
 MAX_MESSAGE = 1 << 20      # 1 MiB, ett TCI-ljudblock är ~16 KiB
+MAX_QUEUED_BINARY = 8 << 20   # ~20 s RX-ljud (48 kHz stereo float32); över det kastas äldsta binärram, text kastas aldrig
+CLOSE_FLUSH_S = 0.5
 
 
 class WsConnection:
+    """Sändning går via en kö och en egen skrivtråd (v0.26.1, 2026-12-03): send_* blockerar aldrig.
+    Skäl: bron anropar send_binary från radiolänkens lästråd. Läste klienten (WSJT-X) inte medan den
+    avkodade blockerade sendall den tråden, radions ström till TCISync stannade och ExpertSDR3 kastade
+    ljud (mörka ränder i WSJT-X-vattenfallet vid varje avkodning). Nu buffras ljudet och levereras sent
+    men helt. Ordningen mellan text och binärt bevaras. Fel i skrivtråden stänger anslutningen; därefter
+    ger send_* ConnectionError."""
+
     def __init__(self, sock):
         self._sock = sock
-        self._send_lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._queue = collections.deque()      # (is_binary, bytes)
+        self._queued_binary = 0
+        self._closing = False
         self.closed = False
+        self.dropped_binary = 0                # binärramar kastade för att kön var full
+        self.max_queued_bytes = 0
+        self._writer = threading.Thread(target=self._write_loop, daemon=True)
+        self._writer.start()
 
     def _read_exact(self, n):
         buf = b""
@@ -80,7 +97,8 @@ class WsConnection:
                 data = b"".join(parts)
                 return data.decode("utf-8", "replace") if first_op == OP_TEXT else data
 
-    def _send_frame(self, opcode, payload):
+    @staticmethod
+    def _frame(opcode, payload):
         n = len(payload)
         head = bytes([0x80 | opcode])
         if n < 126:
@@ -89,8 +107,55 @@ class WsConnection:
             head += bytes([126]) + struct.pack(">H", n)
         else:
             head += bytes([127]) + struct.pack(">Q", n)
-        with self._send_lock:
-            self._sock.sendall(head + payload)
+        return head + payload
+
+    def _send_frame(self, opcode, payload):
+        """Lägger ramen i kön och returnerar direkt. ConnectionError om anslutningen är stängd."""
+        data = self._frame(opcode, payload)
+        binary = opcode == OP_BIN
+        with self._cond:
+            if self.closed or self._closing:
+                raise ConnectionError("closed")
+            self._queue.append((binary, data))
+            if binary:
+                self._queued_binary += len(data)
+                while self._queued_binary > MAX_QUEUED_BINARY:
+                    self._drop_oldest_binary()
+            if self._queued_binary > self.max_queued_bytes:
+                self.max_queued_bytes = self._queued_binary
+            self._cond.notify()
+
+    def _drop_oldest_binary(self):
+        for i, (binary, data) in enumerate(self._queue):
+            if binary:
+                del self._queue[i]
+                self._queued_binary -= len(data)
+                self.dropped_binary += 1
+                return
+        self._queued_binary = 0
+
+    def _write_loop(self):
+        while True:
+            with self._cond:
+                while not self._queue and not self._closing:
+                    self._cond.wait()
+                if not self._queue:
+                    break
+                binary, data = self._queue.popleft()
+                if binary:
+                    self._queued_binary -= len(data)
+            try:
+                self._sock.sendall(data)
+            except OSError:
+                break
+        with self._cond:
+            self.closed = True
+            self._queue.clear()
+            self._queued_binary = 0
+        try:
+            self._sock.close()
+        except OSError:
+            pass
 
     def send_text(self, text):
         self._send_frame(OP_TEXT, text.encode("utf-8"))
@@ -98,7 +163,17 @@ class WsConnection:
     def send_binary(self, data):
         self._send_frame(OP_BIN, bytes(data))
 
+    def queued_bytes(self):
+        with self._cond:
+            return sum(len(d) for _b, d in self._queue)
+
     def close(self):
+        """Skickar det som redan ligger i kön (högst CLOSE_FLUSH_S) och stänger sedan socketen."""
+        with self._cond:
+            self._closing = True
+            self._cond.notify()
+        if threading.current_thread() is not self._writer:
+            self._writer.join(CLOSE_FLUSH_S)
         self.closed = True
         try:
             self._sock.close()

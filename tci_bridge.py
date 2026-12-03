@@ -390,6 +390,12 @@ class TciBridge:
                 m = self._map()
                 if name.upper() == "RX_ENABLE" and len(args) >= 2:
                     self._answer_client("rx_enable:%s,%s;" % (args[0], args[1].lower()))
+                if name.upper() == "MODULATION" and len(args) >= 2 and args[0] == self._crx:
+                    # A radio already in the requested mode sends no reply, and WSJT-X waits 1 s for one
+                    # ("TCI failed set mode"), so the bridge answers for it from the radio's remembered mode.
+                    known = self._state.get((m.tx_key, "MODULATION", str(m.tx_rx)))
+                    if known and known.lower() == args[1].lower():
+                        self._answer_client("modulation:%s,%s;" % (args[0], args[1]))
                 if name.upper() not in LOCAL_AUDIO:       # ljudstart/stopp sköts av _sync_audio
                     self._to_radios(router.client_command(router.format_command(name, args), m, self._crx))
                 if name.upper() == "TRX" and len(args) >= 2 and args[1].lower() == "false":
@@ -500,6 +506,12 @@ class TciBridge:
                     return
                 self._note_radio_ptt(radio_key, msg, m)
                 out = router.radio_message(radio_key, msg, m, self._crx)
+                if "modulation" in msg.lower():
+                    for name, args in router.split_commands(msg):
+                        if name.lower() == "modulation":
+                            self._log("WSJT bridge: radio '%s' sent %s, %s" % (
+                                radio_key, router.format_command(name, args).strip(),
+                                "forwarded to client as %s" % out.strip() if out else "NOT forwarded to client"))
                 if out:
                     conn.send_text(out)
         except (ConnectionError, OSError):

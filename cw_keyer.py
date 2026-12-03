@@ -183,6 +183,205 @@ class IambicKeyer:
         time.sleep(gap / 1000.0)         # mellanrum mellan element
 
 
+MORSE = {
+    "A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.", "G": "--.",
+    "H": "....", "I": "..", "J": ".---", "K": "-.-", "L": ".-..", "M": "--", "N": "-.",
+    "O": "---", "P": ".--.", "Q": "--.-", "R": ".-.", "S": "...", "T": "-", "U": "..-",
+    "V": "...-", "W": ".--", "X": "-..-", "Y": "-.--", "Z": "--..",
+    "0": "-----", "1": ".----", "2": "..---", "3": "...--", "4": "....-",
+    "5": ".....", "6": "-....", "7": "--...", "8": "---..", "9": "----.",
+    "/": "-..-.", "?": "..--..", ".": ".-.-.-", ",": "--..--", "=": "-...-",
+    "+": ".-.-.", "-": "-....-", "'": ".----.", "(": "-.--.", ")": "-.--.-",
+    ":": "---...", ";": "-.-.-.", "\"": ".-..-.", "@": ".--.-.",
+}
+
+
+def text_to_morse(text):
+    """Gör om makrotext till en lista av tecken, varje tecken en sträng av '.'/'-',
+    och ordmellanrum som ' '. Bokstäver mellan lodstreck (|SK|) skrivs ihop till ETT
+    tecken utan teckenmellanrum, samma notation som TCI:s CW_MACROS. Okända tecken
+    hoppas över. Returnerar (symboler, okända tecken)."""
+    out, unknown = [], []
+    joined = None
+    for ch in text.upper():
+        if ch == "|":
+            if joined is None:
+                joined = ""
+            else:
+                if joined:
+                    out.append(joined)
+                joined = None
+            continue
+        if ch.isspace():
+            if joined is None and out and out[-1] != " ":
+                out.append(" ")
+            continue
+        code = MORSE.get(ch)
+        if code is None:
+            unknown.append(ch)
+            continue
+        if joined is not None:
+            joined += code
+        else:
+            out.append(code)
+    if joined:
+        out.append(joined)
+    while out and out[-1] == " ":
+        out.pop()
+    return out, unknown
+
+
+class MacroKeyer:
+    """Sänder CW-makron element för element med KEYER, samma väg som paddeln, i
+    stället för att lämna texten åt ExpertSDR3 (CW_MACROS). Då hörs makrot på den
+    lokala sidotonen, i takt med vad som faktiskt sänds, oavsett TX-radio och
+    mottagare. ExpertSDR3 skickar inga besked per element för CW_MACROS, så
+    sidotonen går inte att synka mot radions egen makrosändning.
+
+    Timing (PARIS): element dot_pct/dash_pct, mellanrum mellan element gap_pct,
+    mellan tecken 3 enheter, mellan ord 7 enheter. WPM läses vid varje tecken, så
+    ett vredbyte under makrot slår igenom direkt.
+
+    send(text) lägger texten i kö (ett nytt makro under pågående sändning spelas
+    efter det första, som CW_MACROS i ExpertSDR3). abort() tömmer kön och klipper
+    pågående element direkt; TX hålls sedan kvar break_in_ms som efter ett vanligt
+    makroslut, så paddeln kan ta över utan att PTT släpps däremellan."""
+
+    def __init__(self, get_wpm, send_keyer, send_trx=None, sidetone=None, log=None,
+                 dot_pct=None, dash_pct=None, gap_pct=None, break_in_ms=None,
+                 ptt_cw_delay_ms=None):
+        self._get_wpm = get_wpm
+        self._send_keyer = send_keyer
+        self._send_trx = send_trx or (lambda _state: None)
+        self._sidetone = sidetone
+        self._log = log or (lambda _t: None)
+        d = DEFAULT_CW_SETTINGS
+        self.dot_pct = dot_pct if dot_pct is not None else d["dot_pct"]
+        self.dash_pct = dash_pct if dash_pct is not None else d["dash_pct"]
+        self.gap_pct = gap_pct if gap_pct is not None else d["gap_pct"]
+        self.break_in_ms = break_in_ms if break_in_ms is not None else d["break_in_ms"]
+        self.ptt_cw_delay_ms = ptt_cw_delay_ms if ptt_cw_delay_ms is not None else d["ptt_cw_delay_ms"]
+        self._lock = threading.Lock()
+        self._queue = []              # symboler att sända (se text_to_morse)
+        self._abort = threading.Event()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._tx_active = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    @property
+    def busy(self):
+        with self._lock:
+            return bool(self._queue)
+
+    def send(self, text):
+        symbols, unknown = text_to_morse(text)
+        if unknown:
+            self._log("CW macro: skipped unknown characters %s" % "".join(sorted(set(unknown))))
+        if not symbols:
+            return
+        with self._lock:
+            if self._queue:
+                self._queue.append(" ")
+            self._queue.extend(symbols)
+            self._abort.clear()
+        self._wake.set()
+
+    def abort(self):
+        with self._lock:
+            had = bool(self._queue)
+            self._queue.clear()
+        if had:
+            self._abort.set()
+            self._wake.set()
+
+    def stop(self):
+        self._stop.set()
+        self.abort()
+        self._wake.set()
+        self._thread.join(timeout=1.0)
+        if self._tx_active:
+            self._send_trx(False)
+            self._tx_active = False
+
+    def _unit_ms(self):
+        wpm = self._get_wpm() or 20
+        return DIT_UNIT_MS / max(int(wpm), 1)
+
+    def _pause(self, ms):
+        """Väntar ms millisekunder. True om väntan avbröts (abort/stop)."""
+        return self._abort.wait(ms / 1000.0) or self._stop.is_set()
+
+    def _pop(self):
+        with self._lock:
+            return self._queue.pop(0) if self._queue else None
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self._run_step()
+            except Exception as e:
+                # Samma princip som IambicKeyer._run: ett undantag får aldrig lämna
+                # PTT pådragen eller sidotonen på.
+                self._log("CW macro error: %s" % e)
+                if self._sidetone:
+                    self._sidetone.off()
+                with self._lock:
+                    self._queue.clear()
+                if self._tx_active:
+                    try:
+                        self._send_trx(False)
+                    except Exception:
+                        pass
+                    self._tx_active = False
+
+    def _run_step(self):
+        sym = self._pop()
+        if sym is None:
+            if self._tx_active:
+                # break-in: väntar på mer text eller släpper PTT efter break_in_ms
+                self._wake.clear()
+                if not self._wake.wait(self.break_in_ms / 1000.0) and not self.busy:
+                    self._send_trx(False)
+                    self._tx_active = False
+                    self._abort.clear()
+            else:
+                self._wake.wait(0.5)
+                self._wake.clear()
+            return
+        if not self._tx_active:
+            self._send_trx(True)
+            self._tx_active = True
+            if self._pause(self.ptt_cw_delay_ms):
+                return
+        u = self._unit_ms()
+        if sym == " ":
+            # ordmellanrum: 7 enheter, varav 3 redan väntats efter förra tecknet
+            self._pause(u * 4)
+            return
+        for i, el in enumerate(sym):
+            if i and self._pause(u * self.gap_pct / 100.0):
+                return
+            if not self._send_element(el, u):
+                return
+        self._pause(u * 3)            # teckenmellanrum
+
+    def _send_element(self, el, u):
+        """Ett element. False om det klipptes av abort()/stop()."""
+        target = u * (self.dot_pct if el == "." else self.dash_pct) / 100.0
+        if self._sidetone:
+            self._sidetone.on()
+        self._send_keyer(True, 0)
+        t0 = time.time()
+        cut = self._pause(target)
+        dur = (time.time() - t0) * 1000.0 if cut else target
+        self._send_keyer(False, int(dur))
+        if self._sidetone:
+            self._sidetone.off()
+        return not cut
+
+
 class StraightKeyer:
     """Rak nyckling för en enkel manipulator/straight key, i stället för
     IambicKeyers paddel-timing (dit/dah-element, squeeze-memory). Här finns

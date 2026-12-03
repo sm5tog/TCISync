@@ -512,6 +512,24 @@ class DialAndRx2Test(unittest.TestCase):
             if name.upper() in br.ARG0_RX:
                 self.assertEqual(rest.rstrip(";").split(",")[0], "1", t)       # aldrig mottagare 0 (RX1)
 
+    def _recv_until(self, wanted):
+        for _ in range(40):
+            try:
+                if self.client.recv().lower() == wanted:
+                    return True
+            except Exception:
+                return False
+        return False
+
+    def test_mode_already_set_on_the_radio_is_answered_by_the_bridge(self):
+        # radion står redan på digu och svarar därför inte, WSJT-X väntar annars förgäves
+        self.client.send("modulation:0,digu;")
+        self.assertTrue(self._recv_until("modulation:0,digu;"))
+
+    def test_mode_different_from_the_radios_is_not_answered_by_the_bridge(self):
+        self.client.send("modulation:0,cw;")
+        self.assertFalse(self._recv_until("modulation:0,cw;"))
+
     def _reconnect(self):
         """Ny klient (ersätter den gamla); returnerar hello-meddelandena."""
         try:

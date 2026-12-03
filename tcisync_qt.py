@@ -1260,6 +1260,10 @@ class Cockpit(QWidget):
                     k.dash_pct = vals["dash_pct"]
                     k.gap_pct = vals["gap_pct"]
                     k.ptt_cw_delay_ms = vals["ptt_cw_delay_ms"]
+            m = self.router.macro_keyer
+            for name in ("dot_pct", "dash_pct", "gap_pct", "break_in_ms", "ptt_cw_delay_ms"):
+                if name in vals:
+                    setattr(m, name, vals[name])
             self._log("CW settings: applied (live)")
             return vals
 

@@ -20,9 +20,10 @@ Två riktningar med eko-spärr: handle_panel/flush (panel -> TCI + modell) och
 handle_tci (TCI -> modell).
 """
 
+import threading
 import time
 
-from cw_keyer import DEFAULT_CW_SETTINGS, IambicKeyer, StraightKeyer
+from cw_keyer import DEFAULT_CW_SETTINGS, IambicKeyer, MacroKeyer, StraightKeyer
 from sidetone import Sidetone
 from panel_functions import DEFAULT_PANEL_MAP, DEFAULT_LED_MAP, DEFAULT_BACKLIGHT
 
@@ -95,11 +96,24 @@ class EncoderRouter:
             volume=cw.get("volume_pct", 35) / 100.0,
             output_name=output_name,
             log=self._log)
+        self._trx_lock = threading.Lock()
+        self._trx_owners = set()   # keyers som just nu vill sända, se _trx_owner
+        self.macro_keyer = MacroKeyer(
+            get_wpm=lambda: self.station.tx_radio().wpm,
+            send_keyer=self._send_keyer,
+            send_trx=self._trx_owner("macro"),
+            sidetone=self.sidetone,
+            log=self._log,
+            dot_pct=cw.get("dot_pct"),
+            dash_pct=cw.get("dash_pct"),
+            gap_pct=cw.get("gap_pct"),
+            break_in_ms=cw.get("break_in_ms"),
+            ptt_cw_delay_ms=cw.get("ptt_cw_delay_ms"))
         self.key_type = cw.get("key_type", "paddle")
         if self.key_type == "straight":
             self.keyer = StraightKeyer(
                 send_keyer=self._send_keyer,
-                send_trx=self._send_keyer_trx,
+                send_trx=self._trx_owner("paddle"),
                 sidetone=self.sidetone,
                 log=self._log,
                 debounce_ms=cw.get("debounce_ms"),
@@ -108,7 +122,7 @@ class EncoderRouter:
             self.keyer = IambicKeyer(
                 get_wpm=lambda: self.station.tx_radio().wpm,
                 send_keyer=self._send_keyer,
-                send_trx=self._send_keyer_trx,
+                send_trx=self._trx_owner("paddle"),
                 sidetone=self.sidetone,
                 log=self._log,
                 dot_pct=cw.get("dot_pct"),
@@ -119,6 +133,7 @@ class EncoderRouter:
                 ptt_cw_delay_ms=cw.get("ptt_cw_delay_ms"))
 
     def stop(self):
+        self.macro_keyer.stop()
         self.keyer.stop()
         self.sidetone.stop()
 
@@ -137,7 +152,7 @@ class EncoderRouter:
         if key_type == "straight":
             self.keyer = StraightKeyer(
                 send_keyer=self._send_keyer,
-                send_trx=self._send_keyer_trx,
+                send_trx=self._trx_owner("paddle"),
                 sidetone=self.sidetone,
                 log=self._log,
                 debounce_ms=debounce_ms,
@@ -146,7 +161,7 @@ class EncoderRouter:
             self.keyer = IambicKeyer(
                 get_wpm=lambda: self.station.tx_radio().wpm,
                 send_keyer=self._send_keyer,
-                send_trx=self._send_keyer_trx,
+                send_trx=self._trx_owner("paddle"),
                 sidetone=self.sidetone,
                 log=self._log,
                 dot_pct=cw_vals.get("dot_pct"),
@@ -197,6 +212,8 @@ class EncoderRouter:
                 self._acc[key] += value
             return False
         if key in ("cw_dit", "cw_dah"):         # manipulator, kort/lång kontakt (byte 4, mask 0x20/0x10)
+            if kind == "press":
+                self.macro_keyer.abort()       # paddeln avbryter ett pågående makro
             if kind in ("press", "release"):
                 if self.key_type == "straight":
                     # Straight-läge: en riktig rak nyckel kan vara inkopplad på
@@ -222,6 +239,24 @@ class EncoderRouter:
         radio = self.station.tx_radio()
         rxi = self.station.tx[1]
         self._send(radio.key, "KEYER:%d,%s,%d;" % (rxi, "true" if state else "false", duration_ms))
+
+    def _trx_owner(self, owner):
+        """Returnerar en send_trx-funktion för en keyer (paddel eller makro). PTT
+        dras när den första ägaren vill sända och släpps först när den sista är klar,
+        så att paddeln kan ta över ett avbrutet makro (och tvärtom) utan att TX
+        släpps däremellan och utan att MON_VOLUME-nivån som ska återställas skrivs
+        över med -60."""
+        def send_trx(state):
+            with self._trx_lock:
+                was = bool(self._trx_owners)
+                if state:
+                    self._trx_owners.add(owner)
+                else:
+                    self._trx_owners.discard(owner)
+                now = bool(self._trx_owners)
+                if was != now:
+                    self._send_keyer_trx(now)
+        return send_trx
 
     def _send_keyer_trx(self, state):
         """Drar den RIKTIGA PTT/TX-motorn (inklusive interlock mot andra radion)
@@ -561,8 +596,10 @@ class EncoderRouter:
         return True
 
     def _send_macro_text(self, text):
+        """Makrot nycklas av MacroKeyer (KEYER per element + lokal sidoton), inte
+        som CW_MACROS, så att det hörs på den lokala sidotonen (v0.26.0)."""
         radio = self.station.tx_radio()
-        self._send(radio.key, "CW_MACROS:%d,%s;" % (self.station.tx[1], text))
+        self.macro_keyer.send(text)
         self._log("CW: %s (sending on %s RX%d)" % (text, radio.name, self.station.tx[1] + 1))
 
     def _toggle_tune(self):
