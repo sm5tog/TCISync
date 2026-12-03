@@ -41,6 +41,7 @@ from sync import Sync
 from tci_bridge import TciBridge, DEFAULT_PORT as BRIDGE_DEFAULT_PORT
 from bridge_router import Mapping
 from bridge_control import ControlServer, DEFAULT_PORT as CONTROL_DEFAULT_PORT
+from hotkeys import MacroHotkeys
 from tci_proxy import TciProxy, DEFAULT_PORT as PROXY_DEFAULT_PORT
 from ecoder_hid import EcoderHid
 from ecoder_decode import Decoder, load_mapping
@@ -310,6 +311,10 @@ class Cockpit(QWidget):
                                      port=int(bridge_cfg.get("control_port", CONTROL_DEFAULT_PORT)))
         if bridge_cfg.get("control"):
             self._control_start()
+
+        self.hotkeys = MacroHotkeys(self._on_macro_key, log=self._log)
+        if load_settings().get("macro_keys"):
+            self.hotkeys.start()
 
         self.proxy = None
         if load_settings().get("tci_proxy", {}).get("enabled"):
@@ -884,8 +889,31 @@ class Cockpit(QWidget):
         ok, _ = self.bridge.set_companion_dial(comp[0], comp[1], hz)
         return ", RX1 %s" % ("set" if ok else "refused")
 
+    def _control_play_macro(self, req):
+        """{"cmd": "play_macro", "slot": 1-3, "radio": "<serienummer>", "rx": 0}: makroplatsen
+        mot given cell (utan radio/rx: TX-cellen). Svar: kind (cw|voice|stopped|none), seconds."""
+        slot, radio, rx = req.get("slot"), req.get("radio"), req.get("rx")
+        if not isinstance(slot, int) or isinstance(slot, bool):
+            return {"ok": False, "error": "slot must be an integer"}
+        if radio is not None and not isinstance(radio, str):
+            return {"ok": False, "error": "radio must be a serial number string"}
+        if rx is not None and (not isinstance(rx, int) or isinstance(rx, bool)):
+            return {"ok": False, "error": "rx must be an integer"}
+        port = req.get("port")
+        if port is not None:
+            match = [r.key for r in self.station.radios if r.port == port]
+            if not match:
+                return {"ok": False, "error": "no radio on TCI port %r" % (port,)}
+            radio = match[0]
+        if self.bridge.ptt_active:
+            return {"ok": False, "error": "not during WSJT-X transmission"}
+        r = self.router.play_slot(slot, radio, rx)
+        if r["kind"] == "none":
+            return {"ok": False, "error": r["text"]}
+        return {"ok": True, "kind": r["kind"], "seconds": r["seconds"]}
+
     def _control_exec(self, req):
-        """GUI-tråden. status | set_place | set_rx | set_dial."""
+        """GUI-tråden. status | set_place | set_rx | set_dial | play_macro | stop_macro."""
         cmd = req.get("cmd")
         if cmd == "status":
             comp = self._control_companion("ramnas")
@@ -895,6 +923,11 @@ class Cockpit(QWidget):
                     "ramnas_rx1_hz": self.bridge.cell_dial(*comp) if comp else None,
                     "switch_audio_ms": self.bridge.switch_stats(),
                     "places": sorted(self._bridge_cells())}
+        if cmd == "play_macro":
+            return self._control_play_macro(req)
+        if cmd == "stop_macro":
+            self.router.stop_macros()
+            return {"ok": True}
         if not self.bridge.running:
             return {"ok": False, "error": "WSJT bridge is not running"}
         if self.bridge.ptt_active:
@@ -1165,6 +1198,10 @@ class Cockpit(QWidget):
                          ("WSJT bridge...", self._open_bridge_settings),
                          ("TCI proxy...", self._open_proxy_settings)):
             menu.addAction(text, cb)
+        keys = menu.addAction("F1-F3 macro keys")
+        keys.setCheckable(True)
+        keys.setChecked(self.hotkeys.running)
+        keys.toggled.connect(self._set_macro_keys)
         menu.addSeparator()
         menu.addAction("About...", self._open_about)
         menu.addSeparator()
@@ -1173,6 +1210,22 @@ class Cockpit(QWidget):
         menu.addSeparator()
         menu.addAction("Exit", self.close)
         menu.exec(event.globalPos())
+
+    # ----- F1-F3 (hotkeys.py) ---------------------------------------------------------
+    def _set_macro_keys(self, on):
+        if on:
+            self.hotkeys.start()
+        else:
+            self.hotkeys.stop()
+        d = load_settings()
+        d["macro_keys"] = bool(on)
+        save_settings(d)
+
+    def _on_macro_key(self, n):
+        """Hotkey-tråden: F<n> spelar makroplats n mot TX-cellen (samma som E-Coder-knappen)."""
+        r = self.router.play_slot(n)
+        if r["kind"] == "none":
+            self._log("F%d: %s" % (n, r["text"]))
 
     # ----- dialoger -------------------------------------------------------------
     def _open_cw_settings(self):
@@ -1688,6 +1741,7 @@ class Cockpit(QWidget):
             self._bridge_timer.stop()
             self._update_timer.stop()
             self.stop_flag.set()
+            self.hotkeys.stop()
             self.router.stop()
             self.control.stop()
             self.bridge.stop()

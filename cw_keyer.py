@@ -196,6 +196,24 @@ MORSE = {
 }
 
 
+def cw_seconds(text, wpm):
+    """Ungefärlig sändtid för en makrotext med standardtiming (PARIS: dit 1, dah 3,
+    element 1, tecken 3, ord 7 enheter). Används för att svara styrgränssnittet."""
+    symbols, _ = text_to_morse(text)
+    units = 0
+    prev_char = False
+    for s in symbols:
+        if s == " ":
+            units += 7
+            prev_char = False
+            continue
+        if prev_char:
+            units += 3
+        units += sum(1 if e == "." else 3 for e in s) + (len(s) - 1)
+        prev_char = True
+    return units * DIT_UNIT_MS / max(int(wpm), 1) / 1000.0
+
+
 def text_to_morse(text):
     """Gör om makrotext till en lista av tecken, varje tecken en sträng av '.'/'-',
     och ordmellanrum som ' '. Bokstäver mellan lodstreck (|SK|) skrivs ihop till ETT

@@ -23,13 +23,14 @@ handle_tci (TCI -> modell).
 import threading
 import time
 
-from cw_keyer import DEFAULT_CW_SETTINGS, IambicKeyer, MacroKeyer, StraightKeyer
+from cw_keyer import DEFAULT_CW_SETTINGS, IambicKeyer, MacroKeyer, StraightKeyer, cw_seconds
 from sidetone import Sidetone
 from voice_keyer import VoiceKeyer
 
 VOICE_MODES = {"LSB", "USB", "AM", "SAM", "DSB", "NFM", "FM", "WFM"}
 DIGITAL_MODES = {"DIGL", "DIGU", "DRM", "SPEC"}
-from panel_functions import DEFAULT_PANEL_MAP, DEFAULT_LED_MAP, DEFAULT_BACKLIGHT
+from panel_functions import (BUTTON_LAYOUT, DEFAULT_BACKLIGHT, DEFAULT_LED_MAP, DEFAULT_PANEL_MAP,
+                             KNOB_PRESS_LAYOUT)
 
 
 def _auto_sidetone_output_name():
@@ -605,25 +606,73 @@ class EncoderRouter:
             self._log("Volume mute: %s" % radio.name)
         return True
 
-    def play_macro(self, text, voice):
-        """Ett makro, valt efter sändcellens mode: CW-texten i CW, wav-filen i
-        LSB/USB/AM/FM, ingenting i digitala moder. Enda ingången för makron, så att
-        F-tangenter och styrgränssnittet kan anropa samma sak (v0.27.0)."""
+    def play_macro(self, text, voice, radio_key=None, rx=None):
+        """Ett makro, valt efter målcellens mode: CW-texten i CW, wav-filen i
+        LSB/USB/AM/FM, ingenting i digitala moder. Enda ingången för makron (E-Coder,
+        F1-F3, styrgränssnittet). Målcell = TX-cellen om radio_key/rx inte anges.
+        Returnerar {"kind": "cw"|"voice"|"stopped"|"none", "seconds": float, "text": ...}."""
         if self.voice_keyer.active:
             self.voice_keyer.abort()      # nytt tryck under uppspelning = stopp
-            return
-        radio = self.station.tx_radio()
-        rxi = self.station.tx[1]
-        mode = (radio.rx[rxi].mode or "").upper() if rxi < radio.rx_count else ""
+            return {"kind": "stopped", "seconds": 0.0, "text": "voice macro stopped"}
+        tx_radio = self.station.tx_radio()
+        radio = self.station.by_key(radio_key) if radio_key else tx_radio
+        if radio is None:
+            return {"kind": "none", "seconds": 0.0, "text": "unknown radio %r" % (radio_key,)}
+        rxi = self.station.tx[1] if rx is None else rx
+        if not 0 <= rxi < radio.rx_count:
+            return {"kind": "none", "seconds": 0.0, "text": "no RX%d on %s" % (rxi + 1, radio.name)}
+        is_tx_cell = radio is tx_radio and rxi == self.station.tx[1]
+        mode = (radio.rx[rxi].mode or "").upper()
         if mode in VOICE_MODES:
-            if voice:
-                self.voice_keyer.play(voice)
-            else:
+            if not voice:
                 self._log("Macro: no voice file for this button (%s)" % mode)
-        elif mode in DIGITAL_MODES:
+                return {"kind": "none", "seconds": 0.0, "text": "no voice file"}
+            try:
+                seconds = self.voice_keyer.duration(voice)
+            except Exception as e:
+                self._log("Voice macro: cannot read %s: %s" % (voice, e))
+                return {"kind": "none", "seconds": 0.0, "text": "cannot read voice file"}
+            self.voice_keyer.play(voice, target=(radio.key, rxi, radio.name))
+            return {"kind": "voice", "seconds": round(seconds, 2), "text": voice}
+        if mode in DIGITAL_MODES:
             self._log("Macro: not used in %s" % mode)
-        elif text:
+            return {"kind": "none", "seconds": 0.0, "text": "not used in %s" % mode}
+        if not text:
+            return {"kind": "none", "seconds": 0.0, "text": "no CW text"}
+        if is_tx_cell:
             self._send_macro_text(text)
+        else:
+            # En annan cell än TX-cellen: radion nycklar själv (ingen lokal sidoton där).
+            self._send(radio.key, "CW_MACROS:%d,%s;" % (rxi, text))
+            self._log("CW: %s (CW_MACROS on %s RX%d)" % (text, radio.name, rxi + 1))
+        return {"kind": "cw", "seconds": round(cw_seconds(text, radio.wpm or WPM_PRESET), 2),
+                "text": text}
+
+    def macro_slots(self):
+        """Makroplatserna i panelordning: [(panel-nyckel, text, wav), ...]. Plats 1 är den första
+        makroknappen i BUTTON_LAYOUT (knapp 1), sedan knapp 6 och 11 i förvalet."""
+        keys = [k for _n, k in BUTTON_LAYOUT] + [k for k, _l in KNOB_PRESS_LAYOUT]
+        out = []
+        for key in keys:
+            entry = self.panel_map.get(key, {})
+            if entry.get("func") == "cw_macro":
+                out.append((key, entry.get("param") or "", entry.get("voice") or ""))
+        return out
+
+    def play_slot(self, n, radio_key=None, rx=None):
+        """Makroplats n (1-baserad), se macro_slots. Används av F1-F3 och styrgränssnittet."""
+        slots = self.macro_slots()
+        if not 1 <= n <= len(slots):
+            return {"kind": "none", "seconds": 0.0, "text": "no macro in slot %d" % n}
+        _key, text, voice = slots[n - 1]
+        return self.play_macro(text, voice, radio_key, rx)
+
+    def stop_macros(self):
+        """Stoppar röstmakro och CW-makro (även CW_MACROS som radion nycklar själv)."""
+        self.voice_keyer.abort()
+        self.macro_keyer.abort()
+        for r in self.station.radios:
+            self._send(r.key, "CW_MACROS_STOP;")
 
     def _voice_target(self):
         radio = self.station.tx_radio()

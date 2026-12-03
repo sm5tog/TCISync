@@ -10,6 +10,9 @@ Protokoll (en JSON-rad per begäran och per svar, UTF-8, avslutad med \\n):
     {"cmd": "status"}
     {"cmd": "set_place", "place": "ramnas" | "blecket"}
     {"cmd": "set_dial", "hz": 10136000}
+    {"cmd": "play_macro", "slot": 1, "radio": "EED05262100884", "rx": 0}   (radio/rx valfria)
+    {"cmd": "play_macro", "slot": 1, "port": 40001, "rx": 0}               (radion via TCI-porten)
+    {"cmd": "stop_macro"}
 Svar: {"ok": true, ...} eller {"ok": false, "error": "text"}. Okänd rad eller trasig JSON ger
 {"ok": false, "error": ...} och anslutningen lever kvar.
 """

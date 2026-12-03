@@ -200,35 +200,51 @@ class LocalMonitor(unittest.TestCase):
 
 
 class ModeChoice(unittest.TestCase):
-    def _router(self, mode):
+    def _router(self, mode, mode2="cw"):
         from encoder_router import EncoderRouter
+        from panel_functions import DEFAULT_PANEL_MAP
 
         class Rx:
             pass
 
         class Radio:
-            key, name, rx_count, wpm = "r", "Radio", 2, 25
-            rx = [Rx(), Rx()]
+            def __init__(self, key, name):
+                self.key, self.name, self.rx_count, self.wpm = key, name, 2, 25
+                self.rx = [Rx(), Rx()]
 
         class Station:
-            radios = [Radio()]
-            tx = (0, 0, 0)
+            def __init__(self):
+                self.radios = [Radio("r", "Radio"), Radio("s", "Other")]
+                self.tx = (0, 0, 0)
 
             def tx_radio(self):
                 return self.radios[0]
 
-        Radio.rx[0].mode = mode
+            def by_key(self, key):
+                return next((x for x in self.radios if x.key == key), None)
+
+        st = Station()
+        st.radios[0].rx[0].mode = mode
+        st.radios[0].rx[1].mode = mode2
+        st.radios[1].rx[0].mode = mode2
+        st.radios[1].rx[1].mode = mode2
         r = EncoderRouter.__new__(EncoderRouter)
-        r.station = Station()
+        r.station = st
         r._log = lambda _t: None
+        r.panel_map = dict(DEFAULT_PANEL_MAP)
+        r.panel_map["zoom_up"] = {"func": "cw_macro", "param": "SM5K", "voice": "a.wav"}
         calls = []
         r._send_macro_text = lambda t: calls.append(("cw", t))
+        r._send = lambda key, cmd: calls.append(("send", key, cmd))
 
         class V:
             active = False
 
-            def play(self, p):
-                calls.append(("voice", p))
+            def play(self, p, target=None):
+                calls.append(("voice", p, target))
+
+            def duration(self, p):
+                return 2.5
 
             def abort(self):
                 calls.append(("abort",))
@@ -237,18 +253,47 @@ class ModeChoice(unittest.TestCase):
 
     def test_cw_mode_sends_text(self):
         r, calls = self._router("cw")
-        r.play_macro("SM5K", "a.wav")
+        res = r.play_macro("SM5K", "a.wav")
         self.assertEqual(calls, [("cw", "SM5K")])
+        self.assertEqual(res["kind"], "cw")
+        self.assertGreater(res["seconds"], 1.0)
 
     def test_ssb_mode_plays_voice(self):
         r, calls = self._router("usb")
-        r.play_macro("SM5K", "a.wav")
-        self.assertEqual(calls, [("voice", "a.wav")])
+        res = r.play_macro("SM5K", "a.wav")
+        self.assertEqual(calls, [("voice", "a.wav", ("r", 0, "Radio"))])
+        self.assertEqual(res, {"kind": "voice", "seconds": 2.5, "text": "a.wav"})
 
     def test_digital_mode_does_nothing(self):
         r, calls = self._router("digu")
-        r.play_macro("SM5K", "a.wav")
+        self.assertEqual(r.play_macro("SM5K", "a.wav")["kind"], "none")
         self.assertEqual(calls, [])
+
+    def test_slots_in_panel_order(self):
+        r, _ = self._router("cw")
+        self.assertEqual([t for _k, t, _v in r.macro_slots()], ["SM5K", "UR 5NN", "TU"])
+
+    def test_slot_on_other_cell_uses_cw_macros(self):
+        r, calls = self._router("cw")
+        res = r.play_slot(3, "s", 1)
+        self.assertEqual(calls, [("send", "s", "CW_MACROS:1,TU;")])
+        self.assertEqual(res["kind"], "cw")
+
+    def test_slot_voice_on_other_cell(self):
+        r, calls = self._router("cw", mode2="lsb")
+        r.play_slot(1, "s", 0)
+        self.assertEqual(calls, [("voice", "a.wav", ("s", 0, "Other"))])
+
+    def test_bad_slot_and_radio(self):
+        r, calls = self._router("cw")
+        self.assertEqual(r.play_slot(9)["kind"], "none")
+        self.assertEqual(r.play_slot(1, "x", 0)["kind"], "none")
+        self.assertEqual(r.play_slot(1, "s", 5)["kind"], "none")
+        self.assertEqual(calls, [])
+
+    def test_cw_seconds_paris(self):
+        from cw_keyer import cw_seconds
+        self.assertAlmostEqual(cw_seconds("PARIS", 20), 2.58, places=3)
 
 
 if __name__ == "__main__":

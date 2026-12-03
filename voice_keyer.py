@@ -199,11 +199,17 @@ class VoiceKeyer:
             p["aborted"] = True
             p["done"].set()
 
-    def play(self, path):
+    def play(self, path, target=None):
+        """target: (radio_key, rx, radio name), None = get_target() (the TX cell)."""
         if self.active:
             self.abort()
             return
-        threading.Thread(target=self._run, args=(path,), daemon=True).start()
+        threading.Thread(target=self._run, args=(path, target), daemon=True).start()
+
+    def duration(self, path):
+        """Length of the (processed) file in seconds. Loads and caches the file."""
+        x, rate = self._load(path)
+        return len(x) / float(rate)
 
     # ----- inside the thread -------------------------------------------------
     def _load(self, path):
@@ -216,14 +222,14 @@ class VoiceKeyer:
         self._cache[path] = (mtime, x, rate)
         return x, rate
 
-    def _run(self, path):
+    def _run(self, path, target=None):
         name = os.path.basename(path)
         try:
             x, rate = self._load(path)
         except Exception as e:
             self._log("Voice macro: cannot read %s: %s" % (path, e))
             return
-        key, rx, radio_name = self._get_target()
+        key, rx, radio_name = target or self._get_target()
         link = self.links.get(key)
         if link is None:
             self._log("Voice macro: no connection to %s" % radio_name)
