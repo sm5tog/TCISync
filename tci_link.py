@@ -52,6 +52,13 @@ class TciLink:
         self.hello = []                     # textmeddelanden fram till och med 'ready;' vid senaste anslutningen
         self.connect_listeners = []         # callbacks (radio_key, anslutningsnummer) efter varje lyckad (åter)anslutning
         self.connections = 0                # antal lyckade anslutningar sedan start
+        self._ready = False                 # anslutningen klar (efter hello), se is_connected
+
+    @property
+    def is_connected(self):
+        """True när anslutningen är klar (hello till och med ready; mottaget) och websocketen fortfarande öppen.
+        Under handskakningen efter en återanslutning är den False, så att inget skickas innan radion är redo."""
+        return self._ready and self._ws is not None
 
     def _notify_connected(self):
         for cb in list(self.connect_listeners):
@@ -88,6 +95,7 @@ class TciLink:
 
     def _run(self):
         while not self._stop.is_set():
+            self._ready = False
             try:
                 ws = websocket.create_connection("ws://%s:%d" % (self.ip, self.port),
                                                  timeout=3)
@@ -98,6 +106,7 @@ class TciLink:
                 if self._stop.is_set():
                     break
                 self.connections += 1
+                self._ready = True
                 self._emit(kind="status", connected=True)
                 self._notify_connected()
                 buf = ""
@@ -132,6 +141,7 @@ class TciLink:
                 if isinstance(e, ConnectionRefusedError) or "10061" in str(e):
                     hint = " - the radio or remote control is probably not running"
                 self._emit(kind="log", text="TCI error (%s, %s:%d): %s%s" % (self.name, self.ip, self.port, e, hint))
+            self._ready = False
             with self._lock:
                 self._ws = None
             self._emit(kind="status", connected=False)

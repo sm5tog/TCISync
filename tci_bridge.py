@@ -31,6 +31,7 @@ DEFAULT_PORT = 60001
 SPLIT_DELTA_LIMIT_HZ = 20000                  # större skillnad mellan VFO B och VFO A är ingen split-offset
 AUDIO_WATCHDOG_S = 3.0                        # så länge får RX-ljudet utebli innan AUDIO_START skickas om
 AUDIO_WATCHDOG_TICK_S = 1.0
+TX_STATE_RECHECK_S = 300.0                    # öra-radion rapporterar sändning så länge: läsfråga om sändningsläget (missat trx:false?)
 CLIENT_LOG_LIMIT = 60                         # antal första klientkommandon per anslutning som loggas
 LOCAL_AUDIO = {"AUDIO_START", "AUDIO_STOP"}   # hanteras av TciBridge._sync_audio, inte av routern
 
@@ -70,6 +71,9 @@ class TciBridge:
         self.watchdog_tick_s = AUDIO_WATCHDOG_TICK_S
         self._watchdog_stop = threading.Event()
         self._watchdog_restarts = 0     # antal omstarter i rad utan att ljud kommit (för att inte fylla loggen)
+        self._radio_tx = {}             # radio_key -> {("TRX"|"TUNE", rx)} som radion rapporterar som sändande
+        self._radio_tx_since = {}       # radio_key -> monotonic-tid då radion började sända
+        self._tx_long_logged = False    # loggat att vakten arbetar trots lång sändning (en gång per sändning)
         self.tx_audio_blocked = lambda: False   # sätts av Cockpit: True medan ett röstmakro sänder
 
     def audio_cell_in_use(self, radio_key, rx):
@@ -281,6 +285,11 @@ class TciBridge:
         celler glöms ur `_audio_cells` och `_sync_audio` startar om dem (annars tror bron att
         ljudet redan går, medan kommandon fortsätter fungera men ljudet uteblir)."""
         with self._lock:
+            self._radio_tx.pop(radio_key, None)          # ny anslutning: sändningsläget läses om ur dess hello
+            self._radio_tx_since.pop(radio_key, None)
+            link = self.links.get(radio_key)
+            for text in list(link.hello if link is not None else ()):
+                self._note_radio_state(radio_key, text, None)
             lost = {c for c in self._audio_cells if c[0] == radio_key}
             self._log("WSJT bridge: radio '%s' connected (connection #%d), audio %s" % (
                 radio_key, number, "restarted" if lost and self._client is not None else "not needed"))
@@ -301,14 +310,22 @@ class TciBridge:
         """Vill klienten ha ljud men har inget RX-ljudblock kommit från RX-cellen på `watchdog_s`
         sekunder, skickas AUDIO_SAMPLERATE och AUDIO_START om. Täcker alla orsaker till en tyst
         ljudström (radion har glömt strömmen, kommandot gick förlorat), inte bara återanslutning.
-        Loggar de första omstarterna i en följd och sedan var tionde."""
+        Loggar de första omstarterna i en följd och sedan var tionde.
+        Under sändning på öra-radionen tystnar RX-ljudet: det är driftläge, inte fel, och vakten väntar (ingen
+        omstart, ingen loggrad). När sändningen slutar räknas tystnaden från det ögonblicket. Är öra-länken nere
+        väntar vakten också: återanslutningen startar ljudet (_on_radio_connected)."""
         with self._lock:
             if self._client is None or not self._audio_on:
+                return
+            m = self._map()
+            if self._ear_transmitting(m):
+                return
+            link = self.links.get(m.ear_key)
+            if link is not None and not link.is_connected:
                 return
             silent = time.monotonic() - self._audio_ref
             if silent < self.watchdog_s:
                 return
-            m = self._map()
             self._watchdog_restarts += 1
             n = self._watchdog_restarts
             if n <= 3 or n % 10 == 0:
@@ -316,6 +333,46 @@ class TciBridge:
                           % (m.ear_key, silent, n))
             self._audio_cells.discard((m.ear_key, m.ear_rx))
             self._sync_audio(m)
+
+    def _ear_transmitting(self, m):
+        """Sänder öra-radionen (radions egna trx/tune, eller brons PTT innan radions eko kommit)? Bara öra-radionen
+        räknas: sänder den andra stationen fortsätter vakten som vanligt (full duplex mellan Ramnäs och Blecket).
+        Lång sändning är inget ljudfel: har radion rapporterat sändning i TX_STATE_RECHECK_S frågas den om läget
+        (TRX:rx; och TUNE:rx; för de mottagare som sänder). Svarar den false följer vakten det som ett vanligt
+        sändningsslut; svarar den true eller inte alls väntar vakten vidare och frågar igen efter samma tid.
+        Uteblivet RX-ljud under sändning startar aldrig om ljudet."""
+        p = self._ptt_map
+        if p is not None and p.tx_key == m.ear_key:
+            return True
+        cur = self._radio_tx.get(m.ear_key)
+        if not cur:
+            return False
+        since = self._radio_tx_since.get(m.ear_key)
+        if since is not None and time.monotonic() - since > TX_STATE_RECHECK_S:
+            self._radio_tx_since[m.ear_key] = time.monotonic()      # nästa kontroll om TX_STATE_RECHECK_S
+            if not self._tx_long_logged:
+                self._tx_long_logged = True
+                self._log("WSJT bridge: radio '%s' has reported TX for more than %.0f s, reading the TX state again"
+                          % (m.ear_key, TX_STATE_RECHECK_S))
+            for kind, rx in sorted(cur):
+                self._send_radio(m.ear_key, "%s:%s;" % (kind, rx))
+        return True
+
+    def _note_radio_tx(self, radio_key, name, args):
+        """Radions sändningsläge (TRX/TUNE per mottagare). När sändningen slutar räknas vaktens tystnad från nu."""
+        on = args[1].lower() == "true"
+        cur = self._radio_tx.setdefault(radio_key, set())
+        was = bool(cur)
+        if on:
+            cur.add((name, args[0]))
+        else:
+            cur.discard((name, args[0]))
+        if cur and not was:
+            self._radio_tx_since[radio_key] = time.monotonic()
+            self._tx_long_logged = False
+        elif was and not cur:
+            self._radio_tx_since.pop(radio_key, None)
+            self._audio_ref = time.monotonic()
 
     # ----- klientsidan ----------------------------------------------------------
     def _serve_client(self, conn):
@@ -407,6 +464,7 @@ class TciBridge:
                 if name.upper() == "TRX" and len(args) >= 2 and args[1].lower() == "false":
                     self._finish_tx_timing()
                     self._ptt_map = None
+                    self._audio_ref = time.monotonic()      # vaktens tystnad räknas från sändningens slut
             if self._audio_on or self._audio_cells:
                 self._sync_audio(self._map())
 
@@ -480,6 +538,8 @@ class TciBridge:
                         self._wsjt["a"] = args[2]
                     elif args[1] == "1" and (radio_key, args[0]) == (m.tx_key, str(m.tx_rx)):
                         self._wsjt["b"] = args[2]
+            elif n in ("TRX", "TUNE") and len(args) >= 2:
+                self._note_radio_tx(radio_key, n, args)
             elif n == "MODULATION" and len(args) >= 2:
                 self._state[(radio_key, "MODULATION", args[0])] = args[1]
             elif n == "SPLIT_ENABLE" and len(args) >= 2:

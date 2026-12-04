@@ -423,6 +423,167 @@ class BridgeTest(unittest.TestCase):
         time.sleep(1.0)
         self.assertFalse([t for t in self.a.texts if t.upper().startswith("AUDIO_START")])
 
+    # ----- ljudvakten och sändning (0.28.1) -----------------------------------
+    def _watch(self, ear_tx_same_radio=True, tick=0.05, silent_s=0.4):
+        """Vakten nedskalad. ear_tx_same_radio: Ram>Ram (öra och TX på radio A), annars öra A och TX B."""
+        lines = []
+        self.bridge._log = lines.append
+        self.mapping = br.Mapping("A", 0, "A", 1) if ear_tx_same_radio else br.Mapping("A", 0, "B", 1)
+        self.bridge.watchdog_s, self.bridge.watchdog_tick_s = silent_s, tick
+        self.client.send("audio_samplerate:48000;")
+        self.client.send("audio_start:0;")
+        self.assertTrue(wait_for(lambda: "AUDIO_START:0;" in self.a.texts))
+        self._audio(self.a, 0, 0.3)
+        return lines
+
+    def _audio(self, radio, rx, seconds):
+        """Radion skickar RX-ljud i `seconds` sekunder (klienten läser det som kommer)."""
+        end = time.time() + seconds
+        self.client.settimeout(0.05)
+        while time.time() < end:
+            radio.emit(block(frames.RX_AUDIO_STREAM, rx))
+            try:
+                self.client.recv()
+            except Exception:
+                pass
+            time.sleep(0.02)
+
+    def _starts(self):
+        return self.a.texts.count("AUDIO_START:0;")
+
+    def test_watchdog_quiet_during_own_transmission_ram_ram(self):
+        lines = self._watch()
+        self.client.send("trx:0,true,tci;")                     # WSJT-X sänder (bron: PTT till A RX2)
+        self.assertTrue(wait_for(lambda: "trx:1,true,tci;" in self.a.texts))
+        self.a.emit("trx:1,true;")                              # radions eko, RX-ljudet tystnar
+        time.sleep(2.0)                                          # fem gånger vaktens gräns
+        self.assertEqual(self._starts(), 1, "no audio restart during TX")
+        self.assertFalse([l for l in lines if "no RX audio" in l])
+        self.client.send("trx:0,false,tci;")
+        self.a.emit("trx:1,false;")
+        self._audio(self.a, 0, 1.0)                             # ljudet tillbaka direkt
+        self.assertEqual(self._starts(), 1, "no restart after TX when audio returns")
+
+    def test_watchdog_restarts_when_audio_does_not_return_after_tx(self):
+        lines = self._watch()
+        self.client.send("trx:0,true,tci;")
+        self.a.emit("trx:1,true;")
+        time.sleep(1.0)
+        self.assertEqual(self._starts(), 1)
+        self.client.send("trx:0,false,tci;")
+        self.a.emit("trx:1,false;")
+        t_end = time.time()
+        self.assertTrue(wait_for(lambda: self._starts() >= 2, timeout=3))   # verkligt fel: ljudet kom inte
+        self.assertGreaterEqual(time.time() - t_end, 0.35, "silence counted from the end of TX")
+        self.assertTrue(any("no RX audio from 'A'" in l for l in lines))
+
+    def test_watchdog_repeated_ft8_cycles_no_restart(self):
+        lines = self._watch()
+        for _ in range(8):                                      # nedskalade FT8-perioder: sändning 0,8 s, mottagning 0,4 s
+            self.client.send("trx:0,true,tci;")
+            self.a.emit("trx:1,true;")
+            time.sleep(0.8)
+            self.client.send("trx:0,false,tci;")
+            self.a.emit("trx:1,false;")
+            self._audio(self.a, 0, 0.4)
+        self.assertEqual(self._starts(), 1, "8 TX cycles without audio restart")
+        self.assertFalse([l for l in lines if "no RX audio" in l])
+
+    def test_watchdog_full_duplex_other_station_transmits(self):
+        lines = self._watch(ear_tx_same_radio=False)            # öra Ramnäs (A), sändning Blecket (B)
+        self.client.send("trx:0,true,tci;")
+        self.assertTrue(wait_for(lambda: "trx:1,true,tci;" in self.b.texts))
+        self.b.emit("trx:1,true;")
+        self._audio(self.a, 0, 1.5)                             # A tar emot hela tiden: inget att göra
+        self.assertEqual(self._starts(), 1)
+        self.assertFalse([l for l in lines if "no RX audio" in l])
+        time.sleep(0.2)                                          # A tystnar medan B sänder: verkligt fel på A
+        self.assertTrue(wait_for(lambda: self._starts() >= 2, timeout=3))
+        self.assertTrue(any("no RX audio from 'A'" in l for l in lines))
+        self.client.send("trx:0,false,tci;")
+
+    def test_watchdog_audio_continuing_during_tx_is_forwarded(self):
+        self._watch()
+        self.client.send("trx:0,true,tci;")
+        self.a.emit("trx:1,true;")
+        got = []
+        end = time.time() + 1.0
+        self.client.settimeout(0.05)
+        while time.time() < end:                                # full duplex i radion: ljudet fortsätter
+            self.a.emit(block(frames.RX_AUDIO_STREAM, 0))
+            try:
+                m = self.client.recv()
+                if isinstance(m, bytes) and frames.stream_type(m) == frames.RX_AUDIO_STREAM:
+                    got.append(m)
+            except Exception:
+                pass
+            time.sleep(0.02)
+        self.assertGreater(len(got), 10, "RX audio during TX reaches WSJT-X")
+        self.assertEqual(self._starts(), 1)
+        self.client.send("trx:0,false,tci;")
+
+    def test_watchdog_waits_for_tx_from_another_source(self):
+        lines = self._watch()
+        self.a.emit("trx:0,true;")                              # paddel, makro eller ExpertSDR: ingen PTT från WSJT-X
+        time.sleep(1.5)
+        self.assertEqual(self._starts(), 1)
+        self.assertFalse([l for l in lines if "no RX audio" in l])
+        self.a.emit("tune:0,true;")
+        self.a.emit("trx:0,false;")                             # tune pågår fortfarande
+        time.sleep(1.0)
+        self.assertEqual(self._starts(), 1)
+        self.a.emit("tune:0,false;")
+        self.assertTrue(wait_for(lambda: self._starts() >= 2, timeout=3))   # inget ljud efter: verkligt fel
+
+    def test_watchdog_long_tx_rechecks_state_without_audio_restart(self):
+        import tci_bridge as tb
+        old = tb.TX_STATE_RECHECK_S
+        tb.TX_STATE_RECHECK_S = 0.8
+        try:
+            lines = self._watch()
+            self.a.emit("trx:0,true;")                          # lång sändning, ingen trx:false
+            self.assertTrue(wait_for(lambda: "TRX:0;" in self.a.texts, timeout=3))   # läsfråga efter gränsen
+            self.a.emit("trx:0,true;")                          # radion svarar: sänder fortfarande
+            time.sleep(1.2)                                      # en kontroll till hinner göras
+            self.assertGreaterEqual(self.a.texts.count("TRX:0;"), 2, "asks again after the same time")
+            self.assertEqual(self._starts(), 1, "no audio restart during long TX")
+            self.assertFalse([l for l in lines if "no RX audio" in l])
+            self.assertEqual(sum("reading the TX state again" in l for l in lines), 1)
+            self.a.emit("trx:0,false;")                         # svaret visar att sändningen är slut
+            t_end = time.time()
+            self.assertTrue(wait_for(lambda: self._starts() >= 2, timeout=3))   # inget ljud efter: verkligt fel
+            self.assertGreaterEqual(time.time() - t_end, 0.35)
+        finally:
+            tb.TX_STATE_RECHECK_S = old
+
+    def test_watchdog_long_tx_no_reply_keeps_waiting(self):
+        import tci_bridge as tb
+        old = tb.TX_STATE_RECHECK_S
+        tb.TX_STATE_RECHECK_S = 0.5
+        try:
+            lines = self._watch()
+            self.a.emit("tune:0,true;")                         # radion svarar aldrig på frågan
+            time.sleep(2.0)
+            self.assertIn("TUNE:0;", self.a.texts)
+            self.assertEqual(self._starts(), 1, "no reply is not an audio fault")
+            self.assertFalse([l for l in lines if "no RX audio" in l])
+        finally:
+            tb.TX_STATE_RECHECK_S = old
+
+    def test_watchdog_waits_while_ear_link_is_down_and_audio_restarts_on_reconnect(self):
+        lines = self._watch()
+        conns_before = self.links["A"].connections
+        for c in list(self.a.conns):                            # radion tappar anslutningen
+            c.close()
+        self.assertTrue(wait_for(lambda: not self.links["A"].is_connected, timeout=3))
+        down_starts = self._starts()
+        time.sleep(1.0)                                          # länken nere längre än vaktens gräns
+        self.assertTrue(wait_for(lambda: self.links["A"].connections > conns_before, timeout=6))
+        self.assertTrue(wait_for(lambda: self._starts() == down_starts + 1, timeout=3))
+        self.assertFalse([l for l in lines if "no RX audio" in l], "no watchdog restart while the link was down")
+        self._audio(self.a, 0, 0.8)
+        self.assertEqual(self._starts(), down_starts + 1, "exactly one restart, by the reconnection")
+
 
 class TxTimingTest(unittest.TestCase):
     """Ren tidslogik med falsk klocka (inga sockets, inga trådar)."""
