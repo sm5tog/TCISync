@@ -42,6 +42,9 @@ from tci_bridge import TciBridge, DEFAULT_PORT as BRIDGE_DEFAULT_PORT
 from bridge_router import Mapping
 from bridge_control import ControlServer, DEFAULT_PORT as CONTROL_DEFAULT_PORT
 from hotkeys import MacroHotkeys
+from macro_window import MacroWindow
+from cw_text import CwTextReader
+from panel_functions import FUNCTION_CATALOG, MACRO_COUNT, migrate_macros, normalize_macros
 from tci_proxy import TciProxy, DEFAULT_PORT as PROXY_DEFAULT_PORT
 from ecoder_hid import EcoderHid
 from ecoder_decode import Decoder, load_mapping
@@ -50,7 +53,7 @@ from tcisync import (VERSION, BRIDGE_PLACES, BRIDGE_TX_LIVE, BRIDGE_ROLE_TEXT, H
                      HID_SILENCE_S, _BASE_DIR, DONATE_URL, HELP_URL, UPDATE_REPO,
                      UPDATE_CHECK_URL, UPDATE_CHECK_MS, UPDATER_NAME, load_settings,
                      save_settings, DEFAULT_CW_SETTINGS, FREQ_SCALE, HEAD_SCALE, STATUS_SCALE,
-                     CELL_W, CELL_H, _build_slots, fmt_freq, fmt_split)
+                     CELL_W, CELL_H, _build_slots, visible_rx_for, fmt_freq, fmt_split)
 
 M = th.METRICS
 WINDOW_H = 153      # fönsterhöjd (px), samma som rotorfönstret så att fönstren linjerar
@@ -212,6 +215,14 @@ def _button_row(buttons):
     return row
 
 
+def _func_text(entry):
+    """Knappmappningens text för en knapp: funktionens namn, "Macro 2" för makroplatser."""
+    func = entry.get("func", "unused")
+    if func == "macro":
+        return "Macro %s" % entry.get("param", 1)
+    return FUNCTION_CATALOG.get(func, FUNCTION_CATALOG["unused"])["label"]
+
+
 def _note(text):
     lbl = QLabel(text)
     lbl.setWordWrap(True)
@@ -240,7 +251,7 @@ class Cockpit(QWidget):
         for r in self.station.radios:
             if r.key in station_names:
                 r.name = station_names[r.key]
-        self.slots = _build_slots(self.station)
+        self.slots = _build_slots(self.station, load_settings().get("visible_rx"))
         self.events = queue.Queue()
         self.links = {}
         self.cells = {}          # (radio_key, rx_idx, vfo) -> FreqCell
@@ -251,6 +262,7 @@ class Cockpit(QWidget):
         self._cw_win = None
         self._panel_win = None
         self._about_win = None
+        self._macro_win = None
         self._closed = False
         self._drag = None
         self._moved = False
@@ -277,12 +289,18 @@ class Cockpit(QWidget):
 
         cw_cfg = dict(DEFAULT_CW_SETTINGS)
         cw_cfg.update(load_settings().get("cw", {}))
-        panel_map_cfg = load_settings().get("panel_map", {})
-        led_cfg = load_settings().get("leds", {})
+        cfg = load_settings()
+        if migrate_macros(cfg):     # före 0.29.0 låg makrotexten på E-Coder-knapparna
+            save_settings(cfg)
+            self._log("Macros moved from the E-Coder buttons to the macro list (slots 1-%d)"
+                      % sum(1 for m in cfg["macros"] if m["text"] or m["voice"]))
+        panel_map_cfg = cfg.get("panel_map", {})
+        led_cfg = cfg.get("leds", {})
         self.router = EncoderRouter(
             self.station, self.links, log=self._log,
             cw_settings=cw_cfg, panel_map=panel_map_cfg,
-            led_map=led_cfg.get("map"), backlight_on=led_cfg.get("backlight"))
+            led_map=led_cfg.get("map"), backlight_on=led_cfg.get("backlight"),
+            macros=cfg.get("macros"))
         self.leds = None   # sätts i _start_hid() om E-Codern öppnas
         self.audio = AudioSwitch(self.station, self.links, log=self._log)
         self.sync = Sync(self.station, self.links, log=self._log)
@@ -303,6 +321,8 @@ class Cockpit(QWidget):
                                 echo_guard=self.sync.ignore_echo)
         self.bridge.tx_audio_blocked = lambda: self.router.voice_keyer.active
         self.router.audio_in_use = lambda k, r: self.bridge.running and self.bridge.audio_cell_in_use(k, r)
+        # Makrofönstrets CW-textrad (cw_text.py); ljudet stoppas inte för en cell som bron använder.
+        self.cw_text = CwTextReader(self.links, audio_in_use=self.router.audio_in_use, log=self._log)
         self._bridge_shown = False
         self._bridge_btn_cache = {}
         if bridge_cfg.get("enabled"):
@@ -488,6 +508,7 @@ class Cockpit(QWidget):
         wrap = QHBoxLayout()
         wrap.setContentsMargins(0, 0, 0, 0)
         wrap.setSpacing(M["gap"] * 2 + 4)
+        self._wrap = wrap
         for slot in self.slots:
             wrap.addWidget(self._rx_panel(slot), 1)
         root.addLayout(wrap, 1)
@@ -541,6 +562,69 @@ class Cockpit(QWidget):
         lay.addStretch(1)       # extra höjd hamnar under knappen, innehållet ligger överst
         self.split_btns[(radio_key, rxi)] = split_btn
         return f
+
+    def _rebuild_panels(self):
+        """Bygger om RX-panelerna efter ändrat val (inställningen "visible_rx"). Bara widgets i
+        GUI-tråden, inget nätverk eller disk. Öra/TX och radiolänkar rörs inte."""
+        t0 = time.perf_counter()
+        self.slots = _build_slots(self.station, load_settings().get("visible_rx"))
+        removed = set()
+        while self._wrap.count():
+            w = self._wrap.takeAt(0).widget()
+            if w is not None:
+                removed.add(w)
+                removed.update(w.findChildren(QWidget))
+                w.setParent(None)
+                w.deleteLater()
+        self._scalable = [e for e in self._scalable if e[0] not in removed]
+        self.cells.clear()
+        self.dots.clear()
+        self.split_btns.clear()
+        self._split_text.clear()
+        self._dot_col.clear()
+        for slot in self.slots:
+            self._wrap.addWidget(self._rx_panel(slot), 1)
+        self._refresh()
+        self.adjustSize()
+        self._log("Receivers: %d panel(s) shown (%.0f ms)" % (
+            len(self.slots), (time.perf_counter() - t0) * 1000))
+
+    def _open_receivers(self):
+        """Väljer vilka mottagare (RX) som visas, per radio. Slår igenom direkt. Dolda RX
+        fungerar som vanligt för E-Codern, bron och synken, de ritas bara inte."""
+        win = _dialog(self, "Receivers")
+        win.setAttribute(Qt.WA_DeleteOnClose)
+        cfg = load_settings().get("visible_rx")
+        outer = QVBoxLayout(win)
+        boxes = {}
+        for radio in self.station.radios:
+            outer.addWidget(QLabel("%s (%s)" % (radio.name, radio.place)))
+            row = QHBoxLayout()
+            shown = visible_rx_for(radio, cfg)
+            for i in range(radio.rx_count):
+                cb = QCheckBox("RX%d" % (i + 1))
+                cb.setChecked(i in shown)
+                boxes[(radio.key, i)] = cb
+                row.addWidget(cb)
+            row.addStretch(1)
+            outer.addLayout(row)
+        msg = _note("")
+
+        def on_ok():
+            sel = {r.key: [i for i in range(r.rx_count) if boxes[(r.key, i)].isChecked()]
+                   for r in self.station.radios}
+            if not any(sel.values()):
+                msg.setText("Select at least one receiver.")
+                return
+            d = load_settings()
+            d["visible_rx"] = sel
+            save_settings(d)
+            self._rebuild_panels()
+            win.accept()
+
+        outer.addWidget(msg)
+        outer.addLayout(_button_row([("OK", on_ok), ("Cancel", win.reject)]))
+        win.show()
 
     def _cell_click(self, key, which):
         radio_key, rxi, vfo = key
@@ -890,7 +974,7 @@ class Cockpit(QWidget):
         return ", RX1 %s" % ("set" if ok else "refused")
 
     def _control_play_macro(self, req):
-        """{"cmd": "play_macro", "slot": 1-3, "radio": "<serienummer>", "rx": 0}: makroplatsen
+        """{"cmd": "play_macro", "slot": 1-12, "radio": "<serienummer>", "rx": 0}: makroplatsen
         mot given cell (utan radio/rx: TX-cellen). Svar: kind (cw|voice|stopped|none), seconds."""
         slot, radio, rx = req.get("slot"), req.get("radio"), req.get("rx")
         if not isinstance(slot, int) or isinstance(slot, bool):
@@ -970,6 +1054,8 @@ class Cockpit(QWidget):
 
     def _apply_ontop(self):
         set_topmost(self, self.ontop)
+        if self._macro_win is not None:
+            set_topmost(self._macro_win, self.ontop)
         self._paint_ontop_btn()
 
     def _on_ontop_toggle(self):
@@ -1190,9 +1276,11 @@ class Cockpit(QWidget):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
-        for text, cb in (("CW settings...", self._open_cw_settings),
+        for text, cb in (("Macros...", self._open_macro_window),
+                         ("CW settings...", self._open_cw_settings),
                          ("Button mapping...", self._open_panel_map),
                          ("LEDs...", self._open_led_settings),
+                         ("Receivers...", self._open_receivers),
                          ("View...", self._open_ui_mode_settings),
                          ("Station names...", self._open_station_names),
                          ("WSJT bridge...", self._open_bridge_settings),
@@ -1210,6 +1298,74 @@ class Cockpit(QWidget):
         menu.addSeparator()
         menu.addAction("Exit", self.close)
         menu.exec(event.globalPos())
+
+    # ----- makrofönstret (macro_window.py) ---------------------------------------------
+    def _open_macro_window(self):
+        """Öppnar (eller tar fram) makrofönstret. Position och öppet/stängt sparas under
+        "macro_window" i tcisync_settings.json, se _macro_win_closed."""
+        if self._macro_win is not None:
+            self._macro_win.show()
+            self._macro_win.raise_()
+            return
+        win = MacroWindow(self, play=self._macro_play, stop=self.router.stop_macros,
+                          get_macros=lambda: self.router.macros, save_macros=self._save_macros,
+                          on_close=self._macro_win_closed, snap=self._macro_snap,
+                          on_moved=lambda: self._save_macro_win_state(True),
+                          border_color=th.color("accent_blue"), cw_line=self._macro_cw_line,
+                          dim_color=th.color("text_secondary"))
+        self._macro_win = win
+        state = load_settings().get("macro_window", {})
+        win.adjustSize()
+        if "x" in state and "y" in state:
+            pt = QPoint(int(state["x"]), int(state["y"]))
+            if QGuiApplication.screenAt(pt) is not None:
+                win.move(pt)
+        win.show()
+        set_topmost(win, self.ontop)
+        self._save_macro_win_state(True)
+
+    def _macro_cw_line(self):
+        """Makrofönstrets CW-textrad: avkodar TX-cellens VFO A medan den står i CW."""
+        radio = self.station.tx_radio()
+        rxi = self.station.tx[1]
+        if (radio.rx[rxi].mode or "").upper() != "CW":
+            self.cw_text.set_target(None)
+            return "", "CW text: TX is not in CW"
+        self.cw_text.decoder.center = self.router.sidetone.freq_hz    # CW-pitchen = stationen på VFO:n
+        self.cw_text.set_target((radio.key, rxi))
+        text, status = self.cw_text.status()
+        return text, ("CW text: %s" % status) if status else None
+
+    def _macro_snap(self, x, y, w, h):
+        """Samma magnetiska snapping som huvudfönstret (kopplad till ontop)."""
+        return win_snap.snap("Macros", x, y, w, h) if self.ontop else (x, y)
+
+    def _save_macro_win_state(self, is_open):
+        d = load_settings()
+        state = {"open": is_open}
+        if self._macro_win is not None:
+            state.update(x=self._macro_win.x(), y=self._macro_win.y())
+        d["macro_window"] = state
+        save_settings(d)
+
+    def _macro_win_closed(self):
+        """Fönstret stängs av användaren (öppet = nej) eller av att programmet avslutas
+        (öppet = ja, så att det öppnas igen vid nästa start)."""
+        self._save_macro_win_state(self._closed)
+        self.cw_text.set_target(None)
+        self._macro_win = None
+
+    def _macro_play(self, n):
+        r = self.router.play_slot(n)
+        if r["kind"] == "none":
+            self._log("F%d: %s" % (n, r["text"]))
+
+    def _save_macros(self, macros):
+        self.router.macros = normalize_macros(macros)
+        d = load_settings()
+        d["macros"] = self.router.macros
+        save_settings(d)
+        self._log("Macros saved")
 
     # ----- F1-F3 (hotkeys.py) ---------------------------------------------------------
     def _set_macro_keys(self, on):
@@ -1358,17 +1514,14 @@ class Cockpit(QWidget):
             self._panel_win.show()
             self._panel_win.raise_()
             return
-        from panel_functions import FUNCTION_CATALOG, BUTTON_LAYOUT, KNOB_PRESS_LAYOUT
+        from panel_functions import BUTTON_LAYOUT, KNOB_PRESS_LAYOUT
 
         win = _dialog(self, "Button mapping")
         self._panel_win = win
         self._panel_buttons = {}   # key -> QPushButton (för att uppdatera etiketten efter ändring)
 
         def label_for(key, display_name):
-            entry = self.router.panel_map.get(key, {"func": "unused"})
-            func = entry.get("func", "unused")
-            func_label = FUNCTION_CATALOG.get(func, FUNCTION_CATALOG["unused"])["label"]
-            return "%s\n%s" % (display_name, func_label)
+            return "%s\n%s" % (display_name, _func_text(self.router.panel_map.get(key, {})))
 
         outer = QVBoxLayout(win)
         knob_row = QHBoxLayout()
@@ -1420,48 +1573,33 @@ class Cockpit(QWidget):
         param = QLineEdit("" if cur_param in (None, "") else str(cur_param))
         param.setFixedWidth(120)
         form.addRow("Parameter", param)
-        voice = QLineEdit(entry.get("voice", "") or "")
-        voice.setMinimumWidth(260)
-        voice.setPlaceholderText("used in SSB/AM/FM")
-
-        def browse_voice():
-            from PySide6.QtWidgets import QFileDialog
-            start = voice.text().strip() or os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice")
-            path, _ = QFileDialog.getOpenFileName(pop, "Voice file", start, "Wav files (*.wav)")
-            if path:
-                voice.setText(path)
-
-        voice_row = QHBoxLayout()
-        voice_row.addWidget(voice)
-        browse = QPushButton("Browse...")
-        browse.clicked.connect(browse_voice)
-        voice_row.addWidget(browse)
-        form.addRow("Voice file (wav)", voice_row)
-
-        def sync_voice_row():
-            on = label_to_id.get(combo.currentText()) == "cw_macro"
-            voice.setEnabled(on)
-            browse.setEnabled(on)
-        combo.currentTextChanged.connect(lambda _t: sync_voice_row())
-        sync_voice_row()
+        def sync_param_hint():
+            is_macro = label_to_id.get(combo.currentText()) == "macro"
+            param.setPlaceholderText("1-%d" % MACRO_COUNT if is_macro else "")
+        combo.currentTextChanged.connect(lambda _t: sync_param_hint())
+        sync_param_hint()
 
         def on_ok():
             func = label_to_id.get(combo.currentText(), "unused")
             item = {"func": func}
             param_raw = param.text().strip()
-            if param_raw:
+            if func == "macro":
+                slot = int(param_raw) if param_raw.isdigit() else 0
+                if not 1 <= slot <= MACRO_COUNT:
+                    param.setFocus()
+                    param.selectAll()
+                    return
+                item["param"] = slot
+            elif param_raw:
                 item["param"] = param_raw
-            voice_raw = voice.text().strip()
-            if func == "cw_macro" and voice_raw:
-                item["voice"] = voice_raw
             self.router.panel_map[key] = item
             d = load_settings()
             pm = d.get("panel_map", {})
             pm[key] = item
             d["panel_map"] = pm
             save_settings(d)
-            self._log("Button mapping: %s -> %s" % (name, FUNCTION_CATALOG[func]["label"]))
-            self._panel_buttons[key].setText("%s\n%s" % (name, FUNCTION_CATALOG[func]["label"]))
+            self._log("Button mapping: %s -> %s" % (name, _func_text(item)))
+            self._panel_buttons[key].setText("%s\n%s" % (name, _func_text(item)))
             pop.accept()
 
         outer = QVBoxLayout(pop)
@@ -1742,6 +1880,7 @@ class Cockpit(QWidget):
             self._update_timer.stop()
             self.stop_flag.set()
             self.hotkeys.stop()
+            self.cw_text.stop()
             self.router.stop()
             self.control.stop()
             self.bridge.stop()
@@ -1755,7 +1894,7 @@ class Cockpit(QWidget):
                     self.hid.close()
                 except Exception:
                     pass
-            for w in (self._cw_win, self._panel_win, self._about_win):
+            for w in (self._cw_win, self._panel_win, self._about_win, self._macro_win):
                 if w is not None:
                     w.close()
         event.accept()
@@ -1782,6 +1921,8 @@ class Cockpit(QWidget):
             self.setMinimumSize(self.minimumSizeHint())
         self.show()
         set_topmost(self, self.ontop)
+        if load_settings().get("macro_window", {}).get("open"):
+            self._open_macro_window()
 
 
 def run():

@@ -13,7 +13,7 @@ import sys
 import os
 import json
 
-VERSION = "0.28.1"
+VERSION = "0.31.0"
 # WSJT-bron: två platser. "ramnas" = lokala radions RX2, "blecket" = fjärrradions RX1. Varje plats är
 # RX (grön), TX (röd), RX+TX (orange) eller av (grå); ett klick stegar platsen RX > TX > RX+TX.
 BRIDGE_PLACES = ("ramnas", "blecket")
@@ -78,17 +78,33 @@ STATUS_SCALE = 0.83
 CELL_W = 137      # cellens bredd (px)
 CELL_H = 30       # cellens höjd (px)
 
-def _build_slots(station):
-    """Panelordning: (radio_key, rx_idx, rubrik), en panel per mottagare -
+def default_visible_rx(radio):
+    """Standardvy när inget är valt: lokala radions RX1-RX2 och fjärrradions RX1."""
+    return list(range(min(radio.rx_count, 2 if radio.place == "local" else 1)))
+
+
+def visible_rx_for(radio, visible_cfg=None):
+    """Index (0-baserade) för de mottagare i `radio` som visas. `visible_cfg` är
+    inställningen "visible_rx": {radio_key: [rx_idx, ...]}. Saknas radion där gäller
+    standardvyn."""
+    sel = (visible_cfg or {}).get(radio.key)
+    if sel is None:
+        return default_visible_rx(radio)
+    return sorted(set(i for i in sel if isinstance(i, int) and 0 <= i < radio.rx_count))
+
+
+def _build_slots(station, visible_cfg=None):
+    """Panelordning: (radio_key, rx_idx, rubrik), en panel per synlig mottagare -
     byggd från stationens faktiska (auto-detekterade) radioapparater, inte
-    hårdkodad mot Ramnäs/Blecket-namn."""
-    slots = []
-    for radio in station.radios:
-        prefix = "" if radio.place == "local" else "Remote "
-        for rxi in range(radio.rx_count):
-            label = "%sRX%d" % (prefix, rxi + 1)
-            slots.append((radio.key, rxi, label))
-    return slots
+    hårdkodad mot Ramnäs/Blecket-namn. Är ingen mottagare vald alls gäller standardvyn."""
+    def build(cfg):
+        slots = []
+        for radio in station.radios:
+            prefix = "" if radio.place == "local" else "Remote "
+            for rxi in (visible_rx_for(radio, cfg)):
+                slots.append((radio.key, rxi, "%sRX%d" % (prefix, rxi + 1)))
+        return slots
+    return build(visible_cfg) or build(None)
 
 
 def fmt_freq(hz):

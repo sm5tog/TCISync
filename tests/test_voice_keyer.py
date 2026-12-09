@@ -16,6 +16,7 @@ import numpy as np
 
 import tci_frames as frames
 import voice_keyer as vk
+from panel_functions import MACRO_COUNT, migrate_macros, normalize_macros
 
 
 def wav_bytes(samples_i16, rate=44100, zero_sizes=False):
@@ -232,7 +233,9 @@ class ModeChoice(unittest.TestCase):
         r.station = st
         r._log = lambda _t: None
         r.panel_map = dict(DEFAULT_PANEL_MAP)
-        r.panel_map["zoom_up"] = {"func": "cw_macro", "param": "SM5K", "voice": "a.wav"}
+        r.macros = normalize_macros([{"label": "SM5K", "text": "SM5K", "voice": "a.wav"},
+                                     {"label": "UR 5NN", "text": "UR 5NN"},
+                                     {"label": "TU", "text": "TU"}])
         calls = []
         r._send_macro_text = lambda t: calls.append(("cw", t))
         r._send = lambda key, cmd: calls.append(("send", key, cmd))
@@ -269,9 +272,30 @@ class ModeChoice(unittest.TestCase):
         self.assertEqual(r.play_macro("SM5K", "a.wav")["kind"], "none")
         self.assertEqual(calls, [])
 
-    def test_slots_in_panel_order(self):
-        r, _ = self._router("cw")
-        self.assertEqual([t for _k, t, _v in r.macro_slots()], ["SM5K", "UR 5NN", "TU"])
+    def test_migration_moves_button_macros_to_slots(self):
+        d = {"panel_map": {"zoom_up": {"func": "cw_macro", "param": "SM5K", "voice": "s.wav"},
+                           "zoom_down": {"func": "cw_macro", "param": "UR 5NN"},
+                           "tune": {"func": "tune"},
+                           "listen_a": {"func": "cw_macro", "param": "TEST"}}}
+        self.assertTrue(migrate_macros(d))
+        self.assertEqual([m["text"] for m in d["macros"][:4]], ["SM5K", "UR 5NN", "TEST", ""])
+        self.assertEqual(d["macros"][0]["voice"], "s.wav")
+        self.assertEqual(len(d["macros"]), MACRO_COUNT)
+        self.assertEqual(d["panel_map"]["zoom_up"], {"func": "macro", "param": 1})
+        self.assertEqual(d["panel_map"]["listen_a"], {"func": "macro", "param": 3})
+        self.assertEqual(d["panel_map"]["tune"], {"func": "tune"})
+        self.assertFalse(migrate_macros(d))
+
+    def test_migration_with_old_defaults(self):
+        d = {"panel_map": {"split": {"func": "unused"}}}
+        migrate_macros(d)
+        self.assertEqual([m["text"] for m in d["macros"][:3]], ["SM5K", "UR 5NN", "TU"])
+        self.assertEqual(d["panel_map"]["tune"], {"func": "macro", "param": 3})
+
+    def test_empty_slot_does_nothing(self):
+        r, calls = self._router("cw")
+        self.assertEqual(r.play_slot(12)["kind"], "none")
+        self.assertEqual(calls, [])
 
     def test_slot_on_other_cell_uses_cw_macros(self):
         r, calls = self._router("cw")
@@ -286,7 +310,7 @@ class ModeChoice(unittest.TestCase):
 
     def test_bad_slot_and_radio(self):
         r, calls = self._router("cw")
-        self.assertEqual(r.play_slot(9)["kind"], "none")
+        self.assertEqual(r.play_slot(13)["kind"], "none")
         self.assertEqual(r.play_slot(1, "x", 0)["kind"], "none")
         self.assertEqual(r.play_slot(1, "s", 5)["kind"], "none")
         self.assertEqual(calls, [])

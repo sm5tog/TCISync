@@ -16,9 +16,9 @@ not labeled with a name that happens to describe something else.
 
 FUNCTION_CATALOG = {
     "unused":              {"label": "Unused"},
-    # CW text in CW, the optional "voice" wav file in SSB/AM/FM (EncoderRouter.play_macro).
-    # The id stays "cw_macro" so that saved button mappings keep working.
-    "cw_macro":            {"label": "Macro (CW/voice)", "param": "text", "param_default": ""},
+    # Plays macro slot N (1-12) from the macro list (settings "macros", see the macro
+    # window): CW text in CW, the wav file in SSB/AM/FM (EncoderRouter.play_macro).
+    "macro":               {"label": "Macro", "param": "slot", "param_default": 1},
     "tune":                {"label": "TUNE (toggle transmit)"},
     "toggle_listen_both":  {"label": "Toggle TX+RX listening"},
     "toggle_listen_tx":    {"label": "Temporary TX listening (on/off)"},
@@ -68,17 +68,17 @@ DEFAULT_LED_MAP = {"left": "none", "right": "none", "center": "none"}
 DEFAULT_BACKLIGHT = True   # big-knob light + keypad backlight, shared on/off
 
 DEFAULT_PANEL_MAP = {
-    "zoom_up":              {"func": "cw_macro", "param": "SM5K"},
+    "zoom_up":              {"func": "macro", "param": 1},
     "split":                {"func": "unused"},
     "switch_rx":            {"func": "tune"},
     "rit_reset":            {"func": "unused"},
     "listen_ab":            {"func": "unused"},
-    "zoom_down":            {"func": "cw_macro", "param": "UR 5NN"},
+    "zoom_down":            {"func": "macro", "param": 2},
     "step_down":            {"func": "unused"},
     "step_up":              {"func": "unused"},
     "if_as_rit":            {"func": "unused"},
     "listen_a":             {"func": "unused"},
-    "tune":                 {"func": "cw_macro", "param": "TU"},
+    "tune":                 {"func": "macro", "param": 3},
     "listen_b":             {"func": "toggle_listen_both"},
     "change_vfo":           {"func": "change_vfo"},
     "vfob_onoff":           {"func": "toggle_listen_tx"},
@@ -86,3 +86,57 @@ DEFAULT_PANEL_MAP = {
     "custom_vred_m_tryck":  {"func": "toggle_volume_mute"},
     "custom_vred_h_tryck":  {"func": "toggle_rit"},
 }
+
+
+# ----- macro list (the macro window, F1-F3, E-Coder "Macro" buttons, control interface) -----
+MACRO_COUNT = 12
+
+
+def _macro(label="", text="", voice=""):
+    return {"label": label, "text": text, "voice": voice}
+
+
+DEFAULT_MACROS = ([_macro("SM5K", "SM5K"), _macro("UR 5NN", "UR 5NN"), _macro("TU", "TU")]
+                  + [_macro() for _ in range(MACRO_COUNT - 3)])
+
+
+def normalize_macros(macros):
+    """Always exactly MACRO_COUNT dicts with label/text/voice as strings."""
+    out = []
+    for i in range(MACRO_COUNT):
+        m = macros[i] if macros and i < len(macros) and isinstance(macros[i], dict) else {}
+        out.append(_macro(str(m.get("label") or ""), str(m.get("text") or ""),
+                          str(m.get("voice") or "")))
+    return out
+
+
+_LEGACY_MACRO_DEFAULTS = {
+    "zoom_up":   {"func": "cw_macro", "param": "SM5K"},
+    "zoom_down": {"func": "cw_macro", "param": "UR 5NN"},
+    "tune":      {"func": "cw_macro", "param": "TU"},
+}
+
+
+def migrate_macros(settings):
+    """Before 0.29.0 the macro text and wav file sat on each E-Coder button ("cw_macro").
+    Moves them, in panel order, to slots 1.. of settings["macros"] and points the buttons
+    at their slot ("macro"). Returns True if settings changed."""
+    if "macros" in settings:
+        return False
+    saved = settings.get("panel_map", {})
+    effective = dict(DEFAULT_PANEL_MAP)
+    effective.update(_LEGACY_MACRO_DEFAULTS)   # the defaults before 0.29.0
+    effective.update(saved)
+    keys = [k for _n, k in BUTTON_LAYOUT] + [k for k, _l in KNOB_PRESS_LAYOUT]
+    macros = []
+    new_map = dict(saved)
+    for key in keys:
+        entry = effective.get(key, {})
+        if entry.get("func") != "cw_macro" or len(macros) >= MACRO_COUNT:
+            continue
+        text = str(entry.get("param") or "")
+        macros.append(_macro(text, text, str(entry.get("voice") or "")))
+        new_map[key] = {"func": "macro", "param": len(macros)}
+    settings["macros"] = normalize_macros(macros)
+    settings["panel_map"] = new_map
+    return True

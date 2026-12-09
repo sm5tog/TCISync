@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""macro_window.py - litet makrofönster (som SDC:s "Macro"-fönster): 12 knappar i två rader,
+ESC-knapp, ett kugghjul som öppnar redigeringen av makrolistan och en stängknapp.
+Ramlöst: flyttas genom att dra i en tom yta (med snapping via callbacken snap).
+
+Fönstret äger inga makron själv. Det får callbacks från Cockpit:
+  play(n)          -> EncoderRouter.play_slot(n) (CW-text i CW, wav i SSB/AM/FM)
+  stop()           -> EncoderRouter.stop_macros()
+  get_macros()     -> lista med MACRO_COUNT dicts {"label","text","voice"}
+  save_macros(lst) -> tillämpar live och sparar i tcisync_settings.json
+  snap(x, y, w, h) -> (x, y) efter snapping mot andra fönster
+  on_moved()       -> sparar positionen efter en flytt
+  cw_line()        -> (text, status eller None) för CW-textraden, frågas var 200:e ms
+Ett klick skickar bara ett TCI-kommando eller startar wav-uppspelningen (egen tråd i
+VoiceKeyer), så inget blockerar GUI-tråden.
+"""
+
+import os
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont, QFontMetrics, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QVBoxLayout, QWidget)
+
+from panel_functions import MACRO_COUNT
+
+PER_ROW = 6
+VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice")
+
+
+def button_text(n, macro):
+    """Knapptexten, samma form som SDC: "F4-5NA". Tom plats: bara "F4"."""
+    name = macro["label"] or macro["text"] or os.path.splitext(os.path.basename(macro["voice"]))[0]
+    return "F%d-%s" % (n, name) if name else "F%d" % n
+
+
+class MacroWindow(QWidget):
+    def __init__(self, parent, play, stop, get_macros, save_macros, on_close=None,
+                 snap=None, on_moved=None, border_color="#555555", cw_line=None,
+                 dim_color="#888888"):
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
+        self.setWindowTitle("Macros")
+        self.setObjectName("macroWindow")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet("#macroWindow{border:1px solid %s}" % border_color)
+        self._snap = snap or (lambda x, y, _w, _h: (x, y))
+        self._on_moved = on_moved
+        self._drag = None
+        self._play = play
+        self._stop = stop
+        self._get_macros = get_macros
+        self._save_macros = save_macros
+        self._on_close = on_close
+        self._buttons = []
+        self._editor = None
+        self._cw_line = cw_line
+        self._cw_shown = None
+        self._dim_color = dim_color
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 6, 8, 8)
+        outer.setSpacing(6)
+
+        top = QHBoxLayout()
+        esc = QPushButton("ESC")
+        esc.setFixedWidth(50)
+        esc.setToolTip("Stop the macro that is playing (Esc)")
+        esc.clicked.connect(lambda: self._stop())
+        top.addWidget(esc)
+        top.addStretch(1)
+        gear = QPushButton("⚙")
+        gear.setFixedWidth(30)
+        gear.setToolTip("Edit macros")
+        gear.clicked.connect(self._open_editor)
+        top.addWidget(gear)
+        close = QPushButton("×")
+        close.setFixedWidth(30)
+        close.setToolTip("Close")
+        close.clicked.connect(self.close)
+        top.addWidget(close)
+        outer.addLayout(top)
+
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        for i in range(MACRO_COUNT):
+            b = QPushButton()
+            b.setMinimumWidth(78)
+            b.clicked.connect(lambda _=False, n=i + 1: self._play(n))
+            grid.addWidget(b, i // PER_ROW, i % PER_ROW)
+            self._buttons.append(b)
+        outer.addLayout(grid)
+
+        # CW-textraden: senaste texten längst till höger, äldre skjuts ut till vänster.
+        self._cw = QLabel()
+        font = QFont("Consolas")
+        font.setPointSize(11)
+        self._cw.setFont(font)
+        self._cw.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._cw.setMinimumWidth(10)
+        self._cw.setVisible(cw_line is not None)
+        outer.addWidget(self._cw)
+        self._cw_timer = QTimer(self)
+        self._cw_timer.setInterval(200)
+        self._cw_timer.timeout.connect(self._update_cw)
+
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=lambda: self._stop())
+        self.refresh()
+
+    def refresh(self):
+        for i, (b, m) in enumerate(zip(self._buttons, self._get_macros())):
+            b.setText(button_text(i + 1, m))
+            b.setEnabled(bool(m["text"] or m["voice"]))
+            tip = []
+            if m["text"]:
+                tip.append("CW: %s" % m["text"])
+            if m["voice"]:
+                tip.append("Voice: %s" % os.path.basename(m["voice"]))
+            b.setToolTip("\n".join(tip))
+
+    # ----- flytt (ramlöst fönster) ----------------------------------------------------
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = (event.globalPosition().toPoint(), self.pos())
+
+    def mouseMoveEvent(self, event):
+        if self._drag is None:
+            return
+        start, origin = self._drag
+        delta = event.globalPosition().toPoint() - start
+        x, y = self._snap(origin.x() + delta.x(), origin.y() + delta.y(),
+                          self.width(), self.height())
+        self.move(x, y)
+
+    def mouseReleaseEvent(self, _event):
+        if self._drag is not None and self.pos() != self._drag[1] and self._on_moved:
+            self._on_moved()
+        self._drag = None
+
+    def _update_cw(self):
+        text, status = self._cw_line()
+        shown = (text, status, self._cw.width())
+        if shown == self._cw_shown:
+            return
+        self._cw_shown = shown
+        if status:
+            self._cw.setStyleSheet("color:%s" % self._dim_color)
+            self._cw.setText(status)
+            return
+        self._cw.setStyleSheet("")
+        fits = max(1, self._cw.width() // max(1, QFontMetrics(self._cw.font()).horizontalAdvance("M")))
+        self._cw.setText(text[-fits:])
+
+    def showEvent(self, event):
+        if self._cw_line is not None:
+            self._cw_timer.start()
+        super().showEvent(event)
+
+    def closeEvent(self, event):
+        self._cw_timer.stop()
+        if self._editor is not None:
+            self._editor.close()
+        if self._on_close:
+            self._on_close()
+        super().closeEvent(event)
+
+    # ----- redigering -----------------------------------------------------------
+    def _open_editor(self):
+        if self._editor is not None:
+            self._editor.show()
+            self._editor.raise_()
+            return
+        dlg = QDialog(self, Qt.Dialog | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
+        dlg.setWindowTitle("Edit macros")
+        self._editor = dlg
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(6)
+        for col, text in ((1, "Label"), (2, "CW text"), (3, "Voice file (wav, SSB/AM/FM)")):
+            grid.addWidget(QLabel(text), 0, col)
+        rows = []
+        for i, m in enumerate(self._get_macros()):
+            r = i + 1
+            grid.addWidget(QLabel("F%d" % r), r, 0)
+            label = QLineEdit(m["label"])
+            label.setFixedWidth(110)
+            text = QLineEdit(m["text"])
+            text.setMinimumWidth(170)
+            voice = QLineEdit(m["voice"])
+            voice.setMinimumWidth(220)
+            browse = QPushButton("...")
+            browse.setFixedWidth(30)
+            browse.clicked.connect(lambda _=False, v=voice: self._browse(dlg, v))
+            grid.addWidget(label, r, 1)
+            grid.addWidget(text, r, 2)
+            grid.addWidget(voice, r, 3)
+            grid.addWidget(browse, r, 4)
+            rows.append((label, text, voice))
+
+        def on_ok():
+            self._save_macros([{"label": l.text().strip(), "text": t.text().strip(),
+                                "voice": v.text().strip()} for l, t, v in rows])
+            self.refresh()
+            dlg.close()
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        for caption, cb in (("OK", on_ok), ("Cancel", dlg.close)):
+            b = QPushButton(caption)
+            b.setFixedWidth(90)
+            b.clicked.connect(lambda _=False, c=cb: c())
+            buttons.addWidget(b)
+        buttons.addStretch(1)
+
+        outer = QVBoxLayout(dlg)
+        outer.addLayout(grid)
+        outer.addLayout(buttons)
+        dlg.finished.connect(self._editor_closed)
+        dlg.destroyed.connect(self._editor_closed)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.show()
+
+    def _editor_closed(self, *_args):
+        self._editor = None
+
+    @staticmethod
+    def _browse(parent, field):
+        start = field.text().strip() or VOICE_DIR
+        path, _ = QFileDialog.getOpenFileName(parent, "Voice file", start, "Wav files (*.wav)")
+        if path:
+            field.setText(path)

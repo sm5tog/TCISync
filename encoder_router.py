@@ -29,8 +29,8 @@ from voice_keyer import VoiceKeyer
 
 VOICE_MODES = {"LSB", "USB", "AM", "SAM", "DSB", "NFM", "FM", "WFM"}
 DIGITAL_MODES = {"DIGL", "DIGU", "DRM", "SPEC"}
-from panel_functions import (BUTTON_LAYOUT, DEFAULT_BACKLIGHT, DEFAULT_LED_MAP, DEFAULT_PANEL_MAP,
-                             KNOB_PRESS_LAYOUT)
+from panel_functions import (DEFAULT_BACKLIGHT, DEFAULT_LED_MAP, DEFAULT_MACROS, DEFAULT_PANEL_MAP,
+                             normalize_macros)
 
 
 def _auto_sidetone_output_name():
@@ -66,7 +66,7 @@ def clamp(v, lo, hi):
 
 class EncoderRouter:
     def __init__(self, station, links, log=None, cw_settings=None, panel_map=None,
-                 led_map=None, backlight_on=None):
+                 led_map=None, backlight_on=None, macros=None):
         """cw_settings (valfri dict) -> pitch_hz/ramp_ms (Sidetone) och
         dot_pct/dash_pct/gap_pct (IambicKeyer), se cw_keyer.DEFAULT_CW_SETTINGS
         och sunsync.py:s inläsning från sunsync_settings.json (nyckel "cw").
@@ -85,6 +85,8 @@ class EncoderRouter:
         if led_map:
             self.led_map.update(led_map)
         self.backlight_on = DEFAULT_BACKLIGHT if backlight_on is None else backlight_on
+        # Makrolistan (MACRO_COUNT platser, {"label","text","voice"}), se panel_functions.
+        self.macros = normalize_macros(DEFAULT_MACROS if macros is None else macros)
         self._acc = {"vfo_main": 0, "knob_left": 0, "knob_center": 0, "knob_right": 0}
         self._ts = {}
         self._sent = {}   # tag -> senast skickade värde (för äkta eko-jämförelse, se _guard/_echoed)
@@ -309,7 +311,7 @@ class EncoderRouter:
         """ON/OFF-tillstånd för VILKEN FUNKTION SOM HELST just nu sitter på
         `key` (samma panel_map-uppslag som _press använder), för LED-
         speglingen (se led_states). Funktioner utan ett meningsfullt persist-
-        ent tillstånd (cw_macro, wpm_preset, unused) ger alltid False."""
+        ent tillstånd (macro, wpm_preset, unused) ger alltid False."""
         entry = self.panel_map.get(key, {"func": "unused"})
         func = entry.get("func", "unused")
         if func == "toggle_listen_both":
@@ -363,8 +365,14 @@ class EncoderRouter:
             return True
         if func == "tune":
             return self._toggle_tune()
-        if func == "cw_macro":
-            self.play_macro(param or "", entry.get("voice") or "")
+        if func == "macro":
+            try:
+                n = int(param)
+            except (TypeError, ValueError):
+                n = 1
+            r = self.play_slot(n)
+            if r["kind"] == "none":
+                self._log("Macro %d: %s" % (n, r["text"]))
             return False
         if func == "wpm_preset":
             return self._set_wpm(int(param) if param else WPM_PRESET)
@@ -648,24 +656,15 @@ class EncoderRouter:
         return {"kind": "cw", "seconds": round(cw_seconds(text, radio.wpm or WPM_PRESET), 2),
                 "text": text}
 
-    def macro_slots(self):
-        """Makroplatserna i panelordning: [(panel-nyckel, text, wav), ...]. Plats 1 är den första
-        makroknappen i BUTTON_LAYOUT (knapp 1), sedan knapp 6 och 11 i förvalet."""
-        keys = [k for _n, k in BUTTON_LAYOUT] + [k for k, _l in KNOB_PRESS_LAYOUT]
-        out = []
-        for key in keys:
-            entry = self.panel_map.get(key, {})
-            if entry.get("func") == "cw_macro":
-                out.append((key, entry.get("param") or "", entry.get("voice") or ""))
-        return out
-
     def play_slot(self, n, radio_key=None, rx=None):
-        """Makroplats n (1-baserad), se macro_slots. Används av F1-F3 och styrgränssnittet."""
-        slots = self.macro_slots()
-        if not 1 <= n <= len(slots):
-            return {"kind": "none", "seconds": 0.0, "text": "no macro in slot %d" % n}
-        _key, text, voice = slots[n - 1]
-        return self.play_macro(text, voice, radio_key, rx)
+        """Makroplats n (1-MACRO_COUNT) i self.macros. Används av makrofönstret, F1-F3,
+        E-Coder-knappar med funktionen "macro" och styrgränssnittet."""
+        if not 1 <= n <= len(self.macros):
+            return {"kind": "none", "seconds": 0.0, "text": "no macro slot %d" % n}
+        m = self.macros[n - 1]
+        if not m["text"] and not m["voice"]:
+            return {"kind": "none", "seconds": 0.0, "text": "macro %d is empty" % n}
+        return self.play_macro(m["text"], m["voice"], radio_key, rx)
 
     def stop_macros(self):
         """Stoppar röstmakro och CW-makro (även CW_MACROS som radion nycklar själv)."""

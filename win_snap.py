@@ -11,6 +11,7 @@ TITLE_PREFIXES = (
     "SunSync by SM5K",
     "SM5K WRC Rotator Control",
     "SM5K SPE Tuner Klient",
+    "TCISync (by SM5K)",       # makrofönstret snäpper mot huvudfönstret
 )
 SNAP_DIST = 12
 
