@@ -28,7 +28,7 @@ import webbrowser
 from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame,
-                               QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton,
+                               QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton,
                                QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
 import ee_theme as th
@@ -39,7 +39,7 @@ from encoder_router import EncoderRouter
 from audio import AudioSwitch
 from sync import Sync
 from tci_bridge import TciBridge, DEFAULT_PORT as BRIDGE_DEFAULT_PORT
-from bridge_router import Mapping
+from bridge_router import Mapping, companion_rx, local_cell_rx
 from bridge_control import ControlServer, DEFAULT_PORT as CONTROL_DEFAULT_PORT
 from hotkeys import MacroHotkeys
 from macro_window import MacroWindow
@@ -53,7 +53,7 @@ from tcisync import (VERSION, BRIDGE_PLACES, BRIDGE_TX_LIVE, BRIDGE_ROLE_TEXT, H
                      HID_SILENCE_S, _BASE_DIR, DONATE_URL, HELP_URL, UPDATE_REPO,
                      UPDATE_CHECK_URL, UPDATE_CHECK_MS, UPDATER_NAME, load_settings,
                      save_settings, DEFAULT_CW_SETTINGS, FREQ_SCALE, HEAD_SCALE, STATUS_SCALE,
-                     CELL_W, CELL_H, _build_slots, visible_rx_for, fmt_freq, fmt_split)
+                     CELL_W, CELL_H, _build_slots, all_rx, visible_panels, fmt_freq, fmt_split)
 
 M = th.METRICS
 WINDOW_H = 153      # fönsterhöjd (px), samma som rotorfönstret så att fönstren linjerar
@@ -251,7 +251,7 @@ class Cockpit(QWidget):
         for r in self.station.radios:
             if r.key in station_names:
                 r.name = station_names[r.key]
-        self.slots = _build_slots(self.station, load_settings().get("visible_rx"))
+        self.slots = _build_slots(self.station, load_settings())
         self.events = queue.Queue()
         self.links = {}
         self.cells = {}          # (radio_key, rx_idx, vfo) -> FreqCell
@@ -316,6 +316,7 @@ class Cockpit(QWidget):
         bridge_cfg = load_settings().get("wsjt_bridge", {})
         self._bridge_rx = bridge_cfg.get("rx", "ramnas")      # "ramnas" (lokala radions RX2) | "blecket" (fjärrradions RX1)
         self._bridge_tx = bridge_cfg.get("tx", "ramnas")
+        self._bridge_ramnas_rx = bridge_cfg.get("ramnas_rx", 1)   # local radio receiver for the bridge: 1 = RX2 (default), 0 = RX1
         self.bridge = TciBridge(self.links, self._bridge_mapping, log=self._bridge_log,
                                 port=int(bridge_cfg.get("port", BRIDGE_DEFAULT_PORT)),
                                 echo_guard=self.sync.ignore_echo)
@@ -564,10 +565,10 @@ class Cockpit(QWidget):
         return f
 
     def _rebuild_panels(self):
-        """Bygger om RX-panelerna efter ändrat val (inställningen "visible_rx"). Bara widgets i
+        """Bygger om RX-panelerna efter ändrat val (inställningen "rx_panels"). Bara widgets i
         GUI-tråden, inget nätverk eller disk. Öra/TX och radiolänkar rörs inte."""
         t0 = time.perf_counter()
-        self.slots = _build_slots(self.station, load_settings().get("visible_rx"))
+        self.slots = _build_slots(self.station, load_settings())
         removed = set()
         while self._wrap.count():
             w = self._wrap.takeAt(0).widget()
@@ -590,38 +591,66 @@ class Cockpit(QWidget):
             len(self.slots), (time.perf_counter() - t0) * 1000))
 
     def _open_receivers(self):
-        """Väljer vilka mottagare (RX) som visas, per radio. Slår igenom direkt. Dolda RX
-        fungerar som vanligt för E-Codern, bron och synken, de ritas bara inte."""
+        """Väljer vilka mottagare (RX) som visas och i vilken ordning (Up/Down). Bockade RX ritas
+        i listans ordning, också blandat mellan radiorna. Slår igenom direkt. Dolda RX fungerar
+        som vanligt för E-Codern, bron och synken, de ritas bara inte."""
         win = _dialog(self, "Receivers")
         win.setAttribute(Qt.WA_DeleteOnClose)
-        cfg = load_settings().get("visible_rx")
-        outer = QVBoxLayout(win)
-        boxes = {}
-        for radio in self.station.radios:
-            outer.addWidget(QLabel("%s (%s)" % (radio.name, radio.place)))
-            row = QHBoxLayout()
-            shown = visible_rx_for(radio, cfg)
-            for i in range(radio.rx_count):
-                cb = QCheckBox("RX%d" % (i + 1))
-                cb.setChecked(i in shown)
-                boxes[(radio.key, i)] = cb
-                row.addWidget(cb)
-            row.addStretch(1)
-            outer.addLayout(row)
+        shown = visible_panels(self.station, load_settings())
+        order = shown + [k for k in all_rx(self.station) if k not in shown]
+        lst = QListWidget()
+        lst.setMinimumWidth(260)
+        for key, rxi in order:
+            radio = self.station.by_key(key)
+            item = QListWidgetItem("%s RX%d  (%s)" % (radio.name, rxi + 1, radio.place))
+            item.setData(Qt.UserRole, (key, rxi))
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if (key, rxi) in shown else Qt.Unchecked)
+            lst.addItem(item)
+        lst.setCurrentRow(0)
+        lst.setFixedHeight(min(300, 26 * lst.count() + 8))
+
+        def move(delta):
+            row = lst.currentRow()
+            new = row + delta
+            if row < 0 or not 0 <= new < lst.count():
+                return
+            item = lst.takeItem(row)
+            lst.insertItem(new, item)
+            lst.setCurrentRow(new)
+
+        side = QVBoxLayout()
+        up = QPushButton("Up")
+        down = QPushButton("Down")
+        for b, d in ((up, -1), (down, 1)):
+            b.setFixedWidth(70)
+            b.clicked.connect(lambda _=False, dd=d: move(dd))
+            side.addWidget(b)
+        side.addStretch(1)
+        body = QHBoxLayout()
+        body.addWidget(lst)
+        body.addLayout(side)
         msg = _note("")
 
         def on_ok():
-            sel = {r.key: [i for i in range(r.rx_count) if boxes[(r.key, i)].isChecked()]
-                   for r in self.station.radios}
-            if not any(sel.values()):
+            panels = []
+            for i in range(lst.count()):
+                it = lst.item(i)
+                if it.checkState() == Qt.Checked:
+                    panels.append(list(it.data(Qt.UserRole)))
+            if not panels:
                 msg.setText("Select at least one receiver.")
                 return
             d = load_settings()
-            d["visible_rx"] = sel
+            d["rx_panels"] = panels
+            d.pop("visible_rx", None)
             save_settings(d)
             self._rebuild_panels()
             win.accept()
 
+        outer = QVBoxLayout(win)
+        outer.addWidget(_note("Tick the receivers to show. The panels follow the order of the list."))
+        outer.addLayout(body)
         outer.addWidget(msg)
         outer.addLayout(_button_row([("OK", on_ok), ("Cancel", win.reject)]))
         win.show()
@@ -768,12 +797,13 @@ class Cockpit(QWidget):
     # ----- WSJT-bro -------------------------------------------------------------
     def _bridge_cells(self):
         """{'ramnas': (radio_key, rx_idx), 'blecket': (radio_key, rx_idx)} efter roll, inte namn:
-        Ramnäs = lokala radions RX2, Blecket = fjärrradions RX1. Bron rör aldrig lokala RX1.
-        Saknas en radio (eller lokala radions RX2) saknas dess post."""
+        Ramnäs = lokala radions RX2 (RX1 när "ramnas_rx" är 0 under wsjt_bridge, sedan 0.31.1), Blecket = fjärrradions RX1.
+        Saknas en radio (eller den valda lokala mottagaren) saknas dess post."""
         cells = {}
         for r in self.station.radios:
-            if r.place == "local" and r.rx_count >= 2:
-                cells["ramnas"] = (r.key, 1)
+            rx = local_cell_rx(self._bridge_ramnas_rx, r.rx_count) if r.place == "local" else None
+            if rx is not None:
+                cells["ramnas"] = (r.key, rx)
             elif r.place == "remote":
                 cells["blecket"] = (r.key, 0)
         return cells
@@ -964,7 +994,8 @@ class Cockpit(QWidget):
         """Ramnäs RX1 (mottagare 0 på lokala radion): den styr vilken antenn som är inkopplad, medan
         FT8 går på RX2. Styrgränssnittet håller den på samma frekvens som RX2. Blecket har ingen."""
         cell = self._bridge_cells().get(place)
-        return (cell[0], 0) if place == "ramnas" and cell else None
+        rx = companion_rx(cell[1]) if place == "ramnas" and cell else None
+        return (cell[0], rx) if rx is not None else None
 
     def _control_follow_companion(self, place, hz):
         comp = self._control_companion(place)

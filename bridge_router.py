@@ -36,6 +36,19 @@ ARG0_RX = {"AUDIO_START", "AUDIO_STOP", "RX_SMETER", "RX_SENSORS", "RX_CHANNEL_S
 CHANNEL_ARG = {"VFO", "RX_CHANNEL_ENABLE"}   # args[1] = kanal; kanal 1 (VFO B = sändfrekvens) hör till TX-cellen
 
 
+def local_cell_rx(setting, rx_count):
+    """Receiver index the WSJT bridge uses on the local radio: setting 0 = RX1, anything else = RX2 (the default).
+    None when the radio has too few receivers for that choice."""
+    idx = 0 if setting == 0 else 1
+    return idx if rx_count > idx else None
+
+
+def companion_rx(cell_rx):
+    """The local receiver that follows the bridge cell's dial: RX1 (it selects the antenna) when the cell is RX2,
+    nothing when the cell is RX1 itself."""
+    return 0 if cell_rx == 1 else None
+
+
 def split_commands(text):
     """'a:1,2;b:3;' -> [('a', ['1','2']), ('b', ['3'])]. Namnet behåller sin skiftläge."""
     out = []

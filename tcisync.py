@@ -13,7 +13,7 @@ import sys
 import os
 import json
 
-VERSION = "0.31.0"
+VERSION = "0.32.0"
 # WSJT-bron: två platser. "ramnas" = lokala radions RX2, "blecket" = fjärrradions RX1. Varje plats är
 # RX (grön), TX (röd), RX+TX (orange) eller av (grå); ett klick stegar platsen RX > TX > RX+TX.
 BRIDGE_PLACES = ("ramnas", "blecket")
@@ -83,28 +83,52 @@ def default_visible_rx(radio):
     return list(range(min(radio.rx_count, 2 if radio.place == "local" else 1)))
 
 
-def visible_rx_for(radio, visible_cfg=None):
-    """Index (0-baserade) för de mottagare i `radio` som visas. `visible_cfg` är
-    inställningen "visible_rx": {radio_key: [rx_idx, ...]}. Saknas radion där gäller
-    standardvyn."""
-    sel = (visible_cfg or {}).get(radio.key)
-    if sel is None:
-        return default_visible_rx(radio)
-    return sorted(set(i for i in sel if isinstance(i, int) and 0 <= i < radio.rx_count))
+def all_rx(station):
+    """Alla mottagare i radioordning: [(radio_key, rx_idx), ...]."""
+    return [(r.key, i) for r in station.radios for i in range(r.rx_count)]
 
 
-def _build_slots(station, visible_cfg=None):
-    """Panelordning: (radio_key, rx_idx, rubrik), en panel per synlig mottagare -
-    byggd från stationens faktiska (auto-detekterade) radioapparater, inte
-    hårdkodad mot Ramnäs/Blecket-namn. Är ingen mottagare vald alls gäller standardvyn."""
-    def build(cfg):
-        slots = []
-        for radio in station.radios:
-            prefix = "" if radio.place == "local" else "Remote "
-            for rxi in (visible_rx_for(radio, cfg)):
-                slots.append((radio.key, rxi, "%sRX%d" % (prefix, rxi + 1)))
-        return slots
-    return build(visible_cfg) or build(None)
+def visible_panels(station, settings=None):
+    """De RX som visas, i visningsordning: [(radio_key, rx_idx), ...].
+    Inställningen "rx_panels" ([[radio_key, rx_idx], ...], ordnad) gäller först. Saknas den
+    konverteras en äldre "visible_rx" ({radio_key: [rx_idx, ...]}, radioordning och sedan
+    RX-nummer, radion saknas där = standardvyn). Annars standardvyn. Okända eller dubbla
+    poster kastas. Är resultatet tomt gäller standardvyn."""
+    settings = settings or {}
+    valid = set(all_rx(station))
+    default = [(r.key, i) for r in station.radios for i in default_visible_rx(r)]
+    if "rx_panels" in settings:
+        out = []
+        for e in settings["rx_panels"]:
+            try:
+                k = (e[0], int(e[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            if k in valid and k not in out:
+                out.append(k)
+    elif "visible_rx" in settings:
+        vis = settings["visible_rx"] or {}
+        out = []
+        for r in station.radios:
+            sel = vis.get(r.key)
+            idx = default_visible_rx(r) if sel is None else sorted(
+                set(i for i in sel if isinstance(i, int) and 0 <= i < r.rx_count))
+            out.extend((r.key, i) for i in idx)
+    else:
+        out = default
+    return out or default
+
+
+def _build_slots(station, settings=None):
+    """Panelordning: (radio_key, rx_idx, rubrik), en panel per synlig mottagare i den
+    ordning användaren valt (se visible_panels) - byggd från stationens faktiska
+    (auto-detekterade) radioapparater, inte hårdkodad mot Ramnäs/Blecket-namn."""
+    slots = []
+    for key, rxi in visible_panels(station, settings):
+        radio = station.by_key(key)
+        prefix = "" if radio.place == "local" else "Remote "
+        slots.append((key, rxi, "%sRX%d" % (prefix, rxi + 1)))
+    return slots
 
 
 def fmt_freq(hz):
