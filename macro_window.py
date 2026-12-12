@@ -19,13 +19,14 @@ VoiceKeyer), så inget blockerar GUI-tråden.
 import os
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QFontMetrics, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QVBoxLayout, QWidget)
 
 from panel_functions import MACRO_COUNT
 
 PER_ROW = 6
+WF_H, WF_STRIP = 64, 20      # vattenfallets höjd och teckenremsan under (som cwskims VFO-ruta)
 VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice")
 
 
@@ -38,7 +39,7 @@ def button_text(n, macro):
 class MacroWindow(QWidget):
     def __init__(self, parent, play, stop, get_macros, save_macros, on_close=None,
                  snap=None, on_moved=None, border_color="#555555", cw_line=None,
-                 dim_color="#888888"):
+                 dim_color="#888888", wf=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
         self.setWindowTitle("Macros")
         self.setObjectName("macroWindow")
@@ -100,6 +101,11 @@ class MacroWindow(QWidget):
         self._cw.setMinimumWidth(10)
         self._cw.setVisible(cw_line is not None)
         outer.addWidget(self._cw)
+        self._wf_src = wf                           # wf(width) -> (ppm, [(tecken, x, cc)]) eller None
+        self._wf_lbl = QLabel()
+        self._wf_lbl.setFixedHeight(WF_H + WF_STRIP)
+        self._wf_lbl.setVisible(False)
+        outer.addWidget(self._wf_lbl)
         self._cw_timer = QTimer(self)
         self._cw_timer.setInterval(200)
         self._cw_timer.timeout.connect(self._update_cw)
@@ -137,8 +143,41 @@ class MacroWindow(QWidget):
             self._on_moved()
         self._drag = None
 
+    def _update_wf(self, active):
+        if self._wf_src is None:
+            return
+        r = self._wf_src(max(100, self._wf_lbl.width())) if active else None
+        if r is None:
+            if self._wf_lbl.isVisible():
+                self._wf_lbl.setVisible(False)
+                self.adjustSize()
+            return
+        ppm, letters = r
+        img = QImage.fromData(ppm, "PPM")
+        if img.isNull():
+            self._wf_lbl.setVisible(False)
+            return
+        pm = QPixmap(img.width(), img.height() + WF_STRIP)
+        pm.fill(QColor("#0b0d10"))
+        p = QPainter(pm)
+        p.drawImage(0, 0, img)
+        f = QFont("Consolas")
+        f.setPointSize(11)
+        f.setBold(True)
+        p.setFont(f)
+        for ch, x, cc in letters:
+            low = cc[:1].isdigit() and int(cc[:1]) <= 2
+            p.setPen(QColor("#e6c229" if low else "#ffffff"))
+            p.drawText(int(x) - 6, img.height(), 12, WF_STRIP, Qt.AlignCenter, ch)
+        p.end()
+        self._wf_lbl.setPixmap(pm)
+        if not self._wf_lbl.isVisible():
+            self._wf_lbl.setVisible(True)
+            self.adjustSize()
+
     def _update_cw(self):
         text, status = self._cw_line()
+        self._update_wf(status is None or "audio" in (status or ""))
         shown = (text, status, self._cw.width())
         if shown == self._cw_shown:
             return

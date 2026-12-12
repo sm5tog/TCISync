@@ -44,6 +44,7 @@ from bridge_control import ControlServer, DEFAULT_PORT as CONTROL_DEFAULT_PORT
 from hotkeys import MacroHotkeys
 from macro_window import MacroWindow
 from cw_text import CwTextReader
+from cwskim_text import CwskimTextReader
 from panel_functions import FUNCTION_CATALOG, MACRO_COUNT, migrate_macros, normalize_macros
 from tci_proxy import TciProxy, DEFAULT_PORT as PROXY_DEFAULT_PORT
 from ecoder_hid import EcoderHid
@@ -324,6 +325,7 @@ class Cockpit(QWidget):
         self.router.audio_in_use = lambda k, r: self.bridge.running and self.bridge.audio_cell_in_use(k, r)
         # Makrofönstrets CW-textrad (cw_text.py); ljudet stoppas inte för en cell som bron använder.
         self.cw_text = CwTextReader(self.links, audio_in_use=self.router.audio_in_use, log=self._log)
+        self.cwskim_text = CwskimTextReader()      # makrofönstrets CW-rad kommer från cwskims VFO-ruta (2026-12-12)
         self._bridge_shown = False
         self._bridge_btn_cache = {}
         if bridge_cfg.get("enabled"):
@@ -1342,7 +1344,7 @@ class Cockpit(QWidget):
                           get_macros=lambda: self.router.macros, save_macros=self._save_macros,
                           on_close=self._macro_win_closed, snap=self._macro_snap,
                           on_moved=lambda: self._save_macro_win_state(True),
-                          border_color=th.color("accent_blue"), cw_line=self._macro_cw_line,
+                          border_color=th.color("accent_blue"), cw_line=self._macro_cw_line, wf=self._macro_wf,
                           dim_color=th.color("text_secondary"))
         self._macro_win = win
         state = load_settings().get("macro_window", {})
@@ -1356,16 +1358,23 @@ class Cockpit(QWidget):
         self._save_macro_win_state(True)
 
     def _macro_cw_line(self):
-        """Makrofönstrets CW-textrad: avkodar TX-cellens VFO A medan den står i CW."""
-        radio = self.station.tx_radio()
-        rxi = self.station.tx[1]
-        if (radio.rx[rxi].mode or "").upper() != "CW":
-            self.cw_text.set_target(None)
-            return "", "CW text: TX is not in CW"
-        self.cw_text.decoder.center = self.router.sidetone.freq_hz    # CW-pitchen = stationen på VFO:n
-        self.cw_text.set_target((radio.key, rxi))
-        text, status = self.cw_text.status()
+        """Makrofönstrets CW-textrad: texten från cwskims VFO-ruta (CWK-kedjan). Följer INTE TX-cellen utan den mottagare
+        rutan lyssnar på (Ramnäs lokala radio, index `rx` i rutans svar, RX2 = 1), eftersom CW står på RX2 medan TX-cellen
+        kan stå på RX1 (FT8). Raden visas medan den mottagaren står i CW."""
+        self.cwskim_text.start()
+        listens = self.cwskim_text.rx()
+        listens = 1 if listens is None else listens
+        radio = next((r for r in self.station.radios if r.place == "local"), None)
+        if radio is None or listens >= len(radio.rx):
+            return "", "CW text: no local radio receiver RX%d" % (listens + 1)
+        if (radio.rx[listens].mode or "").upper() != "CW":
+            return "", "CW text: RX%d is not in CW" % (listens + 1)
+        text, status = self.cwskim_text.status()
         return text, ("CW text: %s" % status) if status else None
+
+    def _macro_wf(self, width):
+        self.cwskim_text.wf_w = width
+        return self.cwskim_text.wf()
 
     def _macro_snap(self, x, y, w, h):
         """Samma magnetiska snapping som huvudfönstret (kopplad till ontop)."""
@@ -1912,6 +1921,7 @@ class Cockpit(QWidget):
             self.stop_flag.set()
             self.hotkeys.stop()
             self.cw_text.stop()
+            self.cwskim_text.stop()
             self.router.stop()
             self.control.stop()
             self.bridge.stop()
