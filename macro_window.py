@@ -18,15 +18,15 @@ VoiceKeyer), så inget blockerar GUI-tråden.
 
 import os
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPixmap, QShortcut
-from PySide6.QtWidgets import (QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QPlainTextEdit, QPushButton, QSizeGrip, QSizePolicy, QVBoxLayout, QWidget)
 
 from panel_functions import MACRO_COUNT
 
 PER_ROW = 6
-WF_H, WF_STRIP = 64, 20      # vattenfallets höjd och teckenremsan under (som cwskims VFO-ruta)
+WF_H, WF_STRIP = 48, 18      # vattenfallets höjd och teckenremsan under (som cwskims VFO-ruta)
 VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice")
 
 
@@ -39,7 +39,7 @@ def button_text(n, macro):
 class MacroWindow(QWidget):
     def __init__(self, parent, play, stop, get_macros, save_macros, on_close=None,
                  snap=None, on_moved=None, border_color="#555555", cw_line=None,
-                 dim_color="#888888", wf=None):
+                 dim_color="#888888", wf=None, wf_on=False, on_state=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
         self.setWindowTitle("Macros")
         self.setObjectName("macroWindow")
@@ -60,8 +60,8 @@ class MacroWindow(QWidget):
         self._dim_color = dim_color
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(8, 6, 8, 8)
-        outer.setSpacing(6)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(4)
 
         top = QHBoxLayout()
         esc = QPushButton("ESC")
@@ -70,6 +70,14 @@ class MacroWindow(QWidget):
         esc.clicked.connect(lambda: self._stop())
         top.addWidget(esc)
         top.addStretch(1)
+        self._wf_btn = QPushButton("WF")
+        self._wf_btn.setCheckable(True)
+        self._wf_btn.setChecked(bool(wf_on) and wf is not None)
+        self._wf_btn.setVisible(wf is not None)
+        self._wf_btn.setFixedWidth(34)
+        self._wf_btn.setToolTip("Waterfall of the CW receiver")
+        self._wf_btn.toggled.connect(self._wf_toggled)
+        top.addWidget(self._wf_btn)
         gear = QPushButton("⚙")
         gear.setFixedWidth(30)
         gear.setToolTip("Edit macros")
@@ -92,23 +100,38 @@ class MacroWindow(QWidget):
             self._buttons.append(b)
         outer.addLayout(grid)
 
-        # CW-textraden: senaste texten längst till höger, äldre skjuts ut till vänster.
-        self._cw = QLabel()
-        font = QFont("Consolas")
-        font.setPointSize(11)
-        self._cw.setFont(font)
-        self._cw.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self._cw.setMinimumWidth(10)
-        self._cw.setVisible(cw_line is not None)
-        outer.addWidget(self._cw)
+        self._on_state = on_state
         self._wf_src = wf                           # wf(width) -> (ppm, [(tecken, x, cc)]) eller None
         self._wf_lbl = QLabel()
         self._wf_lbl.setFixedHeight(WF_H + WF_STRIP)
         self._wf_lbl.setVisible(False)
         outer.addWidget(self._wf_lbl)
+
+        # CW-text: skrivskyddad, radbrytande, scrollbar; tar all höjd som fönstret ger (1 rad till hela sidan).
+        self._cw = QPlainTextEdit()
+        font = QFont("Consolas")
+        font.setPointSize(11)
+        self._cw.setFont(font)
+        self._cw.setReadOnly(True)
+        self._cw.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self._cw.setFrameShape(QFrame.NoFrame)
+        self._cw.setStyleSheet("background:transparent")
+        line = QFontMetrics(font).lineSpacing()
+        self._cw.setMinimumHeight(line + 6)
+        self._cw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._cw.setVisible(cw_line is not None)
+        self._cw.sizeHint = lambda h=2 * line + 10: QSize(100, h)     # startstorlek: två rader
+        outer.addWidget(self._cw, 1)
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(14, 14)
+        self.setMinimumWidth(480)
         self._cw_timer = QTimer(self)
         self._cw_timer.setInterval(200)
         self._cw_timer.timeout.connect(self._update_cw)
+        self._size_timer = QTimer(self)             # sparar storleken en kort stund efter sista dragningen
+        self._size_timer.setSingleShot(True)
+        self._size_timer.setInterval(600)
+        self._size_timer.timeout.connect(lambda: self._on_state and self._on_state())
 
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=lambda: self._stop())
         self.refresh()
@@ -146,11 +169,13 @@ class MacroWindow(QWidget):
     def _update_wf(self, active):
         if self._wf_src is None:
             return
-        r = self._wf_src(max(100, self._wf_lbl.width())) if active else None
+        if not active:
+            self._wf_src(0)                          # 0 = inget vattenfall behövs, läsaren slutar hämta
+            self._wf_lbl.setVisible(False)
+            return
+        r = self._wf_src(max(100, self._wf_lbl.width()))
         if r is None:
-            if self._wf_lbl.isVisible():
-                self._wf_lbl.setVisible(False)
-                self.adjustSize()
+            self._wf_lbl.setVisible(False)
             return
         ppm, letters = r
         img = QImage.fromData(ppm, "PPM")
@@ -173,22 +198,41 @@ class MacroWindow(QWidget):
         self._wf_lbl.setPixmap(pm)
         if not self._wf_lbl.isVisible():
             self._wf_lbl.setVisible(True)
-            self.adjustSize()
+
+    def _wf_toggled(self, on):
+        if not on:
+            self._wf_lbl.setVisible(False)
+            self._update_cw()
+        if self._on_state:
+            self._on_state()
+
+    @property
+    def wf_on(self):
+        return self._wf_btn.isChecked()
+
+    def resizeEvent(self, event):
+        self._grip.move(self.width() - self._grip.width() - 1, self.height() - self._grip.height() - 1)
+        super().resizeEvent(event)
+        if self._on_state and self.isVisible():
+            self._size_timer.start()
 
     def _update_cw(self):
         text, status = self._cw_line()
-        self._update_wf(status is None or "audio" in (status or ""))
-        shown = (text, status, self._cw.width())
+        self._update_wf(self._wf_btn.isChecked() and (status is None or "audio" in (status or "")))
+        shown = (text, status)
         if shown == self._cw_shown:
             return
         self._cw_shown = shown
+        sb = self._cw.verticalScrollBar()
+        at_end = sb.value() >= sb.maximum() - 2
         if status:
-            self._cw.setStyleSheet("color:%s" % self._dim_color)
-            self._cw.setText(status)
-            return
-        self._cw.setStyleSheet("")
-        fits = max(1, self._cw.width() // max(1, QFontMetrics(self._cw.font()).horizontalAdvance("M")))
-        self._cw.setText(text[-fits:])
+            self._cw.setStyleSheet("background:transparent;color:%s" % self._dim_color)
+            self._cw.setPlainText(status if not text else "%s\n%s" % (text, status))
+        else:
+            self._cw.setStyleSheet("background:transparent")
+            self._cw.setPlainText(text)
+        if at_end:
+            sb.setValue(sb.maximum())              # följer senaste texten, men inte om du scrollat upp
 
     def showEvent(self, event):
         if self._cw_line is not None:

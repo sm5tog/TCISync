@@ -1345,10 +1345,14 @@ class Cockpit(QWidget):
                           on_close=self._macro_win_closed, snap=self._macro_snap,
                           on_moved=lambda: self._save_macro_win_state(True),
                           border_color=th.color("accent_blue"), cw_line=self._macro_cw_line, wf=self._macro_wf,
-                          dim_color=th.color("text_secondary"))
+                          dim_color=th.color("text_secondary"),
+                          wf_on=load_settings().get("macro_window", {}).get("wf", False),
+                          on_state=lambda: self._save_macro_win_state(True))
         self._macro_win = win
         state = load_settings().get("macro_window", {})
         win.adjustSize()
+        if state.get("w") and state.get("h"):
+            win.resize(max(480, int(state["w"])), max(80, int(state["h"])))
         if "x" in state and "y" in state:
             pt = QPoint(int(state["x"]), int(state["y"]))
             if QGuiApplication.screenAt(pt) is not None:
@@ -1384,7 +1388,8 @@ class Cockpit(QWidget):
         d = load_settings()
         state = {"open": is_open}
         if self._macro_win is not None:
-            state.update(x=self._macro_win.x(), y=self._macro_win.y())
+            state.update(x=self._macro_win.x(), y=self._macro_win.y(), w=self._macro_win.width(),
+                         h=self._macro_win.height(), wf=self._macro_win.wf_on)
         d["macro_window"] = state
         save_settings(d)
 

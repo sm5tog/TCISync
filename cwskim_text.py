@@ -13,7 +13,7 @@ import urllib.request
 
 URL = "http://127.0.0.1:8781/text"
 WF_URL = "http://127.0.0.1:8781/wf?w=%d&h=%d"
-WF_H = 64
+WF_H = 48
 STALE_S = 5.0
 
 
