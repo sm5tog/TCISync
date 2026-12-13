@@ -14,6 +14,9 @@ Protokoll (en JSON-rad per begäran och per svar, UTF-8, avslutad med \\n):
     {"cmd": "play_macro", "slot": 1, "port": 40001, "rx": 0}               (radion via TCI-porten)
     {"cmd": "play_rtty", "slot": 1, "port": 40001, "rx": 0}                (RTTY-makro, samma spärrar)
     {"cmd": "macros"}                                                     (etiketter och texter)
+    {"cmd": "set_macro", "kind": "cw"|"rtty", "n": 1, "label": "CQ", "text": "CQ CQ"}
+    {"cmd": "get_settings"}  {"cmd": "set_setting", "key": "break_in_ms", "value": "400"}
+    {"cmd": "bridge", "on": true}  {"cmd": "reconnect", "port": 40001}
     {"cmd": "stop_macro"}
 Svar: {"ok": true, ...} eller {"ok": false, "error": "text"}. Okänd rad eller trasig JSON ger
 {"ok": false, "error": ...} och anslutningen lever kvar.
@@ -24,7 +27,7 @@ import socket
 import threading
 
 DEFAULT_PORT = 60010
-MAX_LINE = 4096
+MAX_LINE = 20000            # mikrofonblocken (base64) är den längsta raden
 
 
 class ControlServer:

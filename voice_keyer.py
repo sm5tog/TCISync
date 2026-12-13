@@ -33,6 +33,10 @@ FLOAT32 = 3
 AUDIO_LEAD_S = 0.1       # AUDIO_START this long before TRX (WSJT-X starts audio long before PTT)
 CHRONO_GIVE_UP_S = 2.0   # no TX_CHRONO at all after this: give up and release TX
 TAIL_S = 0.15            # silence after the file before TX is released
+LIVE_RATE = 12000        # microphone audio from the remote page: mono int16
+LIVE_IDLE_S = 1.2        # PTT guard: no microphone audio for this long releases TX
+LIVE_MAX_S = 60.0        # PTT guard: longest microphone transmission
+LIVE_BUFFER = LIVE_RATE * 3
 
 _HEADER = struct.Struct("<16I")
 
@@ -231,6 +235,30 @@ class VoiceKeyer:
             more(x, rate, keep)
         return True
 
+    def start_live(self, target):
+        """Microphone transmission, fed by feed_live(). False if something is already playing."""
+        if self.active:
+            return False
+        empty = np.zeros(0, dtype=np.float32)
+        self._live = empty
+        self._fed = time.monotonic()
+        threading.Thread(target=self._run, args=("microphone", target, (empty, LIVE_RATE), True), daemon=True).start()
+        return True
+
+    def feed_live(self, x):
+        """Adds microphone samples (float32, LIVE_RATE). False if no microphone transmission is running."""
+        with self._lock:
+            if self._play is None or not self._play.get("live"):
+                return False
+            self._live = np.concatenate([self._live, x])[-LIVE_BUFFER:]
+            self._fed = time.monotonic()
+        return True
+
+    @property
+    def live(self):
+        p = self._play
+        return p is not None and bool(p.get("live"))
+
     def duration(self, path):
         """Length of the (processed) file in seconds. Loads and caches the file."""
         x, rate = self._load(path)
@@ -247,9 +275,9 @@ class VoiceKeyer:
         self._cache[path] = (mtime, x, rate)
         return x, rate
 
-    def _run(self, path, target=None, samples=None):
+    def _run(self, path, target=None, samples=None, live=False):
         name = os.path.basename(path)
-        kind = "Voice macro" if samples is None else "RTTY"
+        kind = "Microphone" if live else "Voice macro" if samples is None else "RTTY"
         try:
             x, rate = samples or self._load(path)
         except Exception as e:
@@ -262,7 +290,7 @@ class VoiceKeyer:
             return
         p = {"key": key, "rx": rx, "x": x, "rate": rate, "pos": 0, "out": None,
              "out_rate": None, "tail": 0, "chrono": 0, "aborted": False, "done": threading.Event(),
-             "generated": samples is not None}
+             "generated": samples is not None and not live, "live": live}
 
         def on_raw(_key, msg):
             if isinstance(msg, bytes):
@@ -288,7 +316,11 @@ class VoiceKeyer:
                 if p["chrono"] == 0 and elapsed > CHRONO_GIVE_UP_S:
                     self._log("Voice macro: no TX_CHRONO from %s, stopped" % radio_name)
                     break
-                if elapsed > len(p["x"]) / float(rate) + CHRONO_GIVE_UP_S + 1.0:     # x grows when queued
+                if live:
+                    if time.monotonic() - self._fed > LIVE_IDLE_S or elapsed > LIVE_MAX_S:
+                        self._log("Microphone: PTT released by the guard")
+                        break
+                elif elapsed > len(p["x"]) / float(rate) + CHRONO_GIVE_UP_S + 1.0:     # x grows when queued
                     break
         finally:
             if on_raw in link.raw_listeners:
@@ -296,7 +328,7 @@ class VoiceKeyer:
             link.send("TRX:%d,false;" % rx)
             if started_audio and not self._audio_in_use(key, rx):
                 link.send("AUDIO_STOP:%d;" % rx)
-            if self._monitor is not None and (p["aborted"] or p["chrono"] == 0):
+            if self._monitor is not None and not live and (p["aborted"] or p["chrono"] == 0):
                 self._monitor.stop_samples()
             with self._lock:
                 self._play = None
@@ -313,6 +345,18 @@ class VoiceKeyer:
             self._send_chunk(p, link, h, rate, fmt, length, channels)
 
     def _send_chunk(self, p, link, h, rate, fmt, length, channels):
+        if p.get("live"):
+            n = length // channels
+            need = int(round(n * LIVE_RATE / float(rate)))
+            got, self._live = self._live[:need], self._live[need:]
+            got = np.concatenate([got, np.zeros(need - len(got), dtype=np.float32)])
+            chunk = np.interp(np.arange(n) * LIVE_RATE / float(rate), np.arange(need), got).astype(np.float32)
+            p["chrono"] += 1
+            h[6] = frames.TX_AUDIO_STREAM
+            h[3] = 0
+            h[4] = 0
+            link.send_binary(_HEADER.pack(*h) + encode(chunk, channels, fmt))
+            return
         if p["out_rate"] != rate:
             p["pos"] = int(p["pos"] * rate / float(p["out_rate"])) if p["out_rate"] else 0
             p["out"] = resample(p["x"], p["rate"], rate)

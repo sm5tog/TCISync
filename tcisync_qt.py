@@ -15,6 +15,8 @@ skickar en signal via `Bus`, Qt köar den till GUI-tråden. Frekvenscellerna må
 Trim-läge: `python tcisync.py --tweak` visar reglage för textstorlek och cellmått.
 """
 
+import base64
+import numpy as np
 import json
 import os
 import queue
@@ -1105,6 +1107,83 @@ class Cockpit(QWidget):
                     for i, m in enumerate(macros) if m["label"] or m["text"] or m["voice"]]
         return {"ok": True, "cw": slots(self.router.macros), "rtty": slots(self.router.rtty_macros)}
 
+    def _control_set_macro(self, req):
+        """{"cmd": "set_macro", "kind": "cw"|"rtty", "n": 1.., "label": "", "text": ""}: etikett och text i en
+        makroplats; röstfilen lämnas orörd."""
+        kind, n, label, text = req.get("kind"), req.get("n"), req.get("label"), req.get("text")
+        macros = [dict(m) for m in (self.router.rtty_macros if kind == "rtty" else self.router.macros)]
+        if kind not in ("cw", "rtty") or not isinstance(n, int) or not 1 <= n <= len(macros):
+            return {"ok": False, "error": "bad macro slot"}
+        if not isinstance(label, str) or not isinstance(text, str) or len(label) > 20 or len(text) > 120:
+            return {"ok": False, "error": "label up to 20 and text up to 120 characters"}
+        macros[n - 1].update(label=label, text=text)
+        (self._save_rtty_macros if kind == "rtty" else self._save_macros)(macros)
+        for win in self._macro_wins.values():
+            win.refresh()
+        return {"ok": True}
+
+    CONTROL_SETTINGS = {"dot_pct": (50, 150), "dash_pct": (200, 500), "gap_pct": (50, 200), "debounce_ms": (0, 100),
+                        "break_in_ms": (50, 2000), "ptt_cw_delay_ms": (0, 500), "volume_pct": (0, 100)}
+
+    def _control_get_settings(self):
+        cw = dict(DEFAULT_CW_SETTINGS)
+        cw.update(load_settings().get("cw", {}))
+        return {"ok": True, "cw": {k: int(cw.get(k, 35 if k == "volume_pct" else 0)) for k in self.CONTROL_SETTINGS},
+                "qso": {k: str(self._qso_cfg.get(k, "")) for k in ("mycall", "grid", "nr")}}
+
+    def _control_set_setting(self, req):
+        """{"cmd": "set_setting", "key": ..., "value": "text"}: CW-nyckelns tider, volym och QSO-fälten."""
+        key, value = req.get("key"), str(req.get("value", ""))
+        if key in self.CONTROL_SETTINGS:
+            low, high = self.CONTROL_SETTINGS[key]
+            if not value.isdigit() or not low <= int(value) <= high:
+                return {"ok": False, "error": "%s must be %d-%d" % (key, low, high)}
+            d = load_settings()
+            d["cw"] = dict(d.get("cw", {}), **{key: int(value)})
+            save_settings(d)
+            keyer = self.router.keyer
+            if key == "volume_pct":
+                self.router.sidetone.reconfigure(volume=int(value) / 100.0)
+            elif hasattr(keyer, key):
+                setattr(keyer, key, int(value))
+            return {"ok": True}
+        if key in ("mycall", "grid", "nr"):
+            value = value.strip().upper()[:12]
+            if key == "mycall" and not value:
+                return {"ok": False, "error": "call is required"}
+            self._qso_cfg[key] = value
+            if key == "mycall":
+                self.router.qso_values = {"mycall": value}
+            d = load_settings()
+            d["qso"] = dict(d.get("qso", {}), **{key: value})
+            save_settings(d)
+            return {"ok": True}
+        return {"ok": False, "error": "unknown setting"}
+
+    def _control_mic(self, req):
+        """{"cmd": "mic", "action": "start"|"audio"|"stop", "pcm": base64}: microphone to the TX cell. Disabled unless
+        "mic_tx": true stands in the settings file; there is no way to set it over the interface."""
+        keyer, action = self.router.voice_keyer, req.get("action")
+        if action == "stop":
+            if keyer.live:
+                keyer.abort()
+            return {"ok": True}
+        if load_settings().get("mic_tx") is not True:
+            return {"ok": False, "error": "microphone transmission is disabled"}
+        if action == "start":
+            if self.bridge.ptt_active or keyer.active:
+                return {"ok": False, "error": "already transmitting"}
+            keyer.start_live(self.router._voice_target())
+            return {"ok": True}
+        if action == "audio":
+            try:
+                raw = base64.b64decode(str(req.get("pcm", "")), validate=True)
+                x = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            except ValueError:
+                return {"ok": False, "error": "bad audio"}
+            return {"ok": True} if keyer.feed_live(x) else {"ok": False, "error": "microphone is not transmitting"}
+        return {"ok": False, "error": "unknown action"}
+
     def _control_exec(self, req):
         """GUI-tråden. status | macros | set_place | set_rx | set_dial | play_macro | play_rtty | stop_macro."""
         cmd = req.get("cmd")
@@ -1115,13 +1194,38 @@ class Cockpit(QWidget):
                     "rx": self._bridge_rx, "tx": self._bridge_tx, "dial_hz": self.bridge.rx_dial(),
                     "ramnas_rx1_hz": self.bridge.cell_dial(*comp) if comp else None,
                     "switch_audio_ms": self.bridge.switch_stats(),
-                    "places": sorted(self._bridge_cells())}
+                    "radios": [{"name": r.name, "port": r.port, "connected": self.links[r.key].is_connected}
+                               for r in self.station.radios],
+                    "places": sorted(self._bridge_cells()),
+                    "mic_enabled": load_settings().get("mic_tx") is True,
+                    "mic_live": self.router.voice_keyer.live}
         if cmd == "play_macro":
             return self._control_play_macro(req)
         if cmd == "play_rtty":
             return self._control_play_rtty(req)
         if cmd == "macros":
             return self._control_macros()
+        if cmd == "set_macro":
+            return self._control_set_macro(req)
+        if cmd == "get_settings":
+            return self._control_get_settings()
+        if cmd == "set_setting":
+            return self._control_set_setting(req)
+        if cmd == "mic":
+            return self._control_mic(req)
+        if cmd == "bridge":
+            if self.bridge.ptt_active:
+                return {"ok": False, "error": "not during transmission"}
+            (self._bridge_start if req.get("on") else self._bridge_stop)()
+            return {"ok": self.bridge.running == bool(req.get("on"))}
+        if cmd == "reconnect":
+            if self.bridge.ptt_active:
+                return {"ok": False, "error": "not during transmission"}
+            match = [r for r in self.station.radios if r.port == req.get("port")]
+            if not match:
+                return {"ok": False, "error": "no radio on TCI port %r" % (req.get("port"),)}
+            self.links[match[0].key].start()          # stop + start
+            return {"ok": True}
         if cmd == "stop_macro":
             self._macro_stop()
             return {"ok": True}
