@@ -96,8 +96,16 @@ def _macro(label="", text="", voice=""):
     return {"label": label, "text": text, "voice": voice}
 
 
-DEFAULT_MACROS = ([_macro("SM5K", "SM5K"), _macro("UR 5NN", "UR 5NN"), _macro("TU", "TU")]
+DEFAULT_MACROS = ([_macro("SM5K", "SM5K"), _macro("UR 5NN", "UR 5NN"), _macro("TU", "TU [SAVE]")]
                   + [_macro() for _ in range(MACRO_COUNT - 3)])
+
+
+# RTTY has its own macro texts (the macro windows use them while the receiver is in DIGL or DIGU): SDC's S&P set.
+# Placeholders: [MYCALL] [CALL] [EXCH] (599 or 599-<nr>) [SAVE] (log the QSO) [CLEAR] (empty the QSO row).
+DEFAULT_RTTY_MACROS = [_macro(label, text) for label, text in (
+    ("My Call", "[MYCALL]"), ("Exch", "[CALL] [EXCH]-[EXCH]-[MYCALL]"), ("Tu", "TU [SAVE]"), ("GA", "GA"),
+    ("His Call", "[CALL]"), ("hej", "hej"), ("Repeat", "NR-[EXCH]-[EXCH]-[EXCH]"), ("Agn ?", "AGN ?"),
+    ("NR ?", "NR?"), ("Call ?", "CALL?"), ("CQ", "CQ [MYCALL] [MYCALL] TEST"), ("Clear", "[CLEAR]"))]
 
 
 def normalize_macros(macros):

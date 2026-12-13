@@ -45,7 +45,13 @@ from hotkeys import MacroHotkeys
 from macro_window import MacroWindow
 from cw_text import CwTextReader
 from cwskim_text import CwskimTextReader
-from panel_functions import FUNCTION_CATALOG, MACRO_COUNT, migrate_macros, normalize_macros
+import macro_text
+import skimmer_windows
+import qso
+import rtty_gen
+from qso_row import QsoRow
+from panel_functions import (DEFAULT_RTTY_MACROS, FUNCTION_CATALOG, MACRO_COUNT, migrate_macros,
+                             normalize_macros)
 from tci_proxy import TciProxy, DEFAULT_PORT as PROXY_DEFAULT_PORT
 from ecoder_hid import EcoderHid
 from ecoder_decode import Decoder, load_mapping
@@ -263,7 +269,7 @@ class Cockpit(QWidget):
         self._cw_win = None
         self._panel_win = None
         self._about_win = None
-        self._macro_win = None
+        self._macro_wins = {}       # None = TX-cellens ruta, 0 = RX1, 1 = RX2
         self._closed = False
         self._drag = None
         self._moved = False
@@ -302,6 +308,7 @@ class Cockpit(QWidget):
             cw_settings=cw_cfg, panel_map=panel_map_cfg,
             led_map=led_cfg.get("map"), backlight_on=led_cfg.get("backlight"),
             macros=cfg.get("macros"))
+        self.router.rtty_macros = normalize_macros(cfg.get("rtty_macros") or DEFAULT_RTTY_MACROS)
         self.leds = None   # sätts i _start_hid() om E-Codern öppnas
         self.audio = AudioSwitch(self.station, self.links, log=self._log)
         self.sync = Sync(self.station, self.links, log=self._log)
@@ -326,6 +333,15 @@ class Cockpit(QWidget):
         # Makrofönstrets CW-textrad (cw_text.py); ljudet stoppas inte för en cell som bron använder.
         self.cw_text = CwTextReader(self.links, audio_in_use=self.router.audio_in_use, log=self._log)
         self.cwskim_text = CwskimTextReader()      # makrofönstrets CW-rad kommer från cwskims VFO-ruta (2026-12-12)
+        self.rtty_text = macro_text.RttyTextReader()   # RTTY-text till RX-rutorna från cwskims RTTY-fönster
+        self._wf_widths = {}
+        q = cfg.get("qso", {})
+        self._qso_cfg = {"mycall": q.get("mycall", "SM5K"), "grid": q.get("grid", ""), "nr": q.get("nr", "")}
+        self.router.qso_values = {"mycall": self._qso_cfg["mycall"]}
+        self.qso_log = qso.QsoLog(os.path.join(os.path.dirname(os.path.abspath(__file__)), "qso_log.adi"),
+                                  port=int(q.get("port", 2236)))
+        self._qsos = {}             # per macro window: qso.Qso
+        self._tx_lines = {}         # per macro window: qso.TxLog
         self._bridge_shown = False
         self._bridge_btn_cache = {}
         if bridge_cfg.get("enabled"):
@@ -787,6 +803,18 @@ class Cockpit(QWidget):
         self.bridge_frame.hide()
         lay.addWidget(self.bridge_frame)
 
+        # cwskims CW- och RTTY-fönster. Visas bara när "skimmer_dir" pekar på cwskim.
+        folder = load_settings().get("skimmer_dir", "")
+        if skimmer_windows.available(folder):
+            for text, title, args in skimmer_windows.WINDOWS:
+                b = QPushButton(text)
+                b.setFixedSize(44, M["btn_height"])
+                b.setStyleSheet(_btn_qss(th.color("btn_idle_bg"), th.color("btn_hover_bg")))
+                self._font(b, "small", "status", True)
+                b.setToolTip("Open the %s skimmer window" % text)
+                b.clicked.connect(lambda _=False, b=b, f=folder, t=title, a=args: self._on_skimmer(b, f, t, a))
+                lay.addWidget(b)
+
         # Rent ASCII-tecken ("alltid överst") i stället för emoji.
         self.ontop_btn = QPushButton("^")
         self.ontop_btn.setFixedSize(28, M["btn_height"])
@@ -795,6 +823,21 @@ class Cockpit(QWidget):
         lay.addWidget(self.ontop_btn)
         self._paint_ontop_btn()
         return bar
+
+    def _on_skimmer(self, button, folder, title, args):
+        try:
+            if skimmer_windows.open_window(folder, title, args) == "started":
+                button.setEnabled(False)          # no second start while the window is loading
+                self._await_skimmer(button, title, time.monotonic() + 60)
+        except Exception as e:
+            self._log("Skimmer window: %s" % e)
+
+    def _await_skimmer(self, button, title, deadline):
+        """Unlock the button when the window is there (a cold start has taken over 20 s), at the latest after 60 s."""
+        if skimmer_windows.exists(title) or time.monotonic() > deadline:
+            button.setEnabled(True)
+        else:
+            QTimer.singleShot(500, lambda: self._await_skimmer(button, title, deadline))
 
     # ----- WSJT-bro -------------------------------------------------------------
     def _bridge_cells(self):
@@ -1029,8 +1072,36 @@ class Cockpit(QWidget):
             return {"ok": False, "error": r["text"]}
         return {"ok": True, "kind": r["kind"], "seconds": r["seconds"]}
 
+    def _control_play_rtty(self, req):
+        """{"cmd": "play_rtty", "slot": 1-12, "port": 40001, "rx": 0}: RTTY-makrot mot given cell, samma spärrar som
+        från makrofönstret (DIGL/DIGU och bandets RTTY-del, se EncoderRouter.play_rtty)."""
+        slot, port, rx = req.get("slot"), req.get("port"), req.get("rx")
+        if not isinstance(slot, int) or isinstance(slot, bool):
+            return {"ok": False, "error": "slot must be an integer"}
+        if rx is not None and (not isinstance(rx, int) or isinstance(rx, bool)):
+            return {"ok": False, "error": "rx must be an integer"}
+        radio = None
+        if port is not None:
+            match = [r.key for r in self.station.radios if r.port == port]
+            if not match:
+                return {"ok": False, "error": "no radio on TCI port %r" % (port,)}
+            radio = match[0]
+        if self.bridge.ptt_active:
+            return {"ok": False, "error": "not during WSJT-X transmission"}
+        r = self.router.play_rtty(slot, radio, rx)
+        if r["kind"] == "none":
+            return {"ok": False, "error": r["text"]}
+        return {"ok": True, "kind": r["kind"], "seconds": r["seconds"]}
+
+    def _control_macros(self):
+        """{"cmd": "macros"}: etikett och text för CW/röst- och RTTY-makrona, för fjärrsidans knappar."""
+        def slots(macros):
+            return [{"n": i + 1, "label": m["label"], "text": m["text"], "voice": bool(m["voice"])}
+                    for i, m in enumerate(macros) if m["label"] or m["text"] or m["voice"]]
+        return {"ok": True, "cw": slots(self.router.macros), "rtty": slots(self.router.rtty_macros)}
+
     def _control_exec(self, req):
-        """GUI-tråden. status | set_place | set_rx | set_dial | play_macro | stop_macro."""
+        """GUI-tråden. status | macros | set_place | set_rx | set_dial | play_macro | play_rtty | stop_macro."""
         cmd = req.get("cmd")
         if cmd == "status":
             comp = self._control_companion("ramnas")
@@ -1042,8 +1113,12 @@ class Cockpit(QWidget):
                     "places": sorted(self._bridge_cells())}
         if cmd == "play_macro":
             return self._control_play_macro(req)
+        if cmd == "play_rtty":
+            return self._control_play_rtty(req)
+        if cmd == "macros":
+            return self._control_macros()
         if cmd == "stop_macro":
-            self.router.stop_macros()
+            self._macro_stop()
             return {"ok": True}
         if not self.bridge.running:
             return {"ok": False, "error": "WSJT bridge is not running"}
@@ -1087,8 +1162,8 @@ class Cockpit(QWidget):
 
     def _apply_ontop(self):
         set_topmost(self, self.ontop)
-        if self._macro_win is not None:
-            set_topmost(self._macro_win, self.ontop)
+        for win in self._macro_wins.values():
+            set_topmost(win, self.ontop)
         self._paint_ontop_btn()
 
     def _on_ontop_toggle(self):
@@ -1309,7 +1384,9 @@ class Cockpit(QWidget):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
-        for text, cb in (("Macros...", self._open_macro_window),
+        for text, cb in (("Macros RX1...", lambda: self._open_macro_window(0)),
+                         ("Macros RX2...", lambda: self._open_macro_window(1)),
+                         ("Macros (TX cell)...", lambda: self._open_macro_window(None)),
                          ("CW settings...", self._open_cw_settings),
                          ("Button mapping...", self._open_panel_map),
                          ("LEDs...", self._open_led_settings),
@@ -1332,24 +1409,34 @@ class Cockpit(QWidget):
         menu.addAction("Exit", self.close)
         menu.exec(event.globalPos())
 
-    # ----- makrofönstret (macro_window.py) ---------------------------------------------
-    def _open_macro_window(self):
-        """Öppnar (eller tar fram) makrofönstret. Position och öppet/stängt sparas under
-        "macro_window" i tcisync_settings.json, se _macro_win_closed."""
-        if self._macro_win is not None:
-            self._macro_win.show()
-            self._macro_win.raise_()
+    # ----- makrofönstren (macro_window.py) --------------------------------------------
+    # rx None = rutan för TX-cellen (som före 0.33.0), 0/1 = lokala radions RX1/RX2: knapparna sänder
+    # på rutans egen RX och texten följer den mottagarens mode.
+    @staticmethod
+    def _macro_key(rx):
+        return "macro_window" if rx is None else "macro_window_rx%d" % (rx + 1)
+
+    def _open_macro_window(self, rx=None):
+        """Öppnar (eller tar fram) ett makrofönster. Position och öppet/stängt sparas per ruta."""
+        win = self._macro_wins.get(rx)
+        if win is not None:
+            win.show()
+            win.raise_()
             return
-        win = MacroWindow(self, play=self._macro_play, stop=self.router.stop_macros,
-                          get_macros=lambda: self.router.macros, save_macros=self._save_macros,
-                          on_close=self._macro_win_closed, snap=self._macro_snap,
-                          on_moved=lambda: self._save_macro_win_state(True),
-                          border_color=th.color("accent_blue"), cw_line=self._macro_cw_line, wf=self._macro_wf,
-                          dim_color=th.color("text_secondary"),
-                          wf_on=load_settings().get("macro_window", {}).get("wf", False),
-                          on_state=lambda: self._save_macro_win_state(True))
-        self._macro_win = win
-        state = load_settings().get("macro_window", {})
+        state = load_settings().get(self._macro_key(rx), {})
+        win = MacroWindow(self, play=lambda n: self._macro_play(n, rx), stop=self._macro_stop,
+                          tx_line=lambda text: self._tx_line(rx).merge(text),
+                          get_macros=lambda: self._window_macros(rx), save_macros=self._save_macros,
+                          is_rtty=lambda: self._macro_rtty(rx), save_rtty=self._save_rtty_macros,
+                          on_close=lambda: self._macro_win_closed(rx), snap=lambda *a: self._macro_snap(rx, *a),
+                          on_moved=lambda: self._save_macro_win_state(rx, True),
+                          border_color=th.color("accent_blue"), cw_line=lambda: self._macro_line(rx),
+                          wf=lambda width: self._macro_wf(rx, width), dim_color=th.color("text_secondary"),
+                          wf_on=state.get("wf", False), on_state=lambda: self._save_macro_win_state(rx, True),
+                          title=self._macro_title(rx), info=lambda: self._macro_info(rx),
+                          qso_row=QsoRow(self._qso(rx), lambda: self._qso_cfg["nr"], self._set_nr,
+                                         lambda: self._qso_note(rx)))
+        self._macro_wins[rx] = win
         win.adjustSize()
         if state.get("w") and state.get("h"):
             win.resize(max(480, int(state["w"])), max(80, int(state["h"])))
@@ -1359,16 +1446,147 @@ class Cockpit(QWidget):
                 win.move(pt)
         win.show()
         set_topmost(win, self.ontop)
-        self._save_macro_win_state(True)
+        self._save_macro_win_state(rx, True)
+
+    def _restore_macro_windows(self):
+        """Öppnar de rutor som var öppna. Första starten med RX-rutor: den gamla rutan blir RX2 (samma plats),
+        och RX1 läggs under den."""
+        d = load_settings()
+        old = d.get("macro_window", {})
+        if old.get("open") and "macro_window_rx1" not in d and "macro_window_rx2" not in d:
+            d["macro_window_rx2"] = dict(old)
+            d["macro_window_rx1"] = dict(old)
+            if "y" in old:
+                d["macro_window_rx1"]["y"] = old["y"] + old.get("h", 150) + 4
+            d["macro_window"] = dict(old, open=False)
+            save_settings(d)
+        for rx in (0, 1, None):
+            if load_settings().get(self._macro_key(rx), {}).get("open"):
+                self._open_macro_window(rx)
+
+    def _local_radio(self):
+        return next((r for r in self.station.radios if r.place == "local"), None)
+
+    def _local_receiver(self, rx):
+        radio = self._local_radio()
+        return radio.rx[rx] if radio is not None and rx < len(radio.rx) else None
+
+    def _macro_title(self, rx):
+        return "Macros TX" if rx is None else "Macros RX%d" % (rx + 1)
+
+    def _macro_info(self, rx):
+        """Rubriken i rutan: vilken mottagare F-knapparna sänder på och dess mode."""
+        if rx is None:
+            return "TX: %s RX%d" % (self.station.tx_radio().name, self.station.tx[1] + 1)
+        receiver = self._local_receiver(rx)
+        if receiver is None:
+            return "RX%d: not available" % (rx + 1)
+        return "%s RX%d  %s" % (self._local_radio().name, rx + 1, (receiver.mode or "?").upper())
+
+    def _macro_rtty(self, rx):
+        """True while the window's receiver (rx None: the TX cell) is in DIGL or DIGU: RTTY macros."""
+        if rx is None:
+            receiver = self.station.tx_radio().rx[self.station.tx[1]]
+        else:
+            receiver = self._local_receiver(rx)
+        return receiver is not None and (receiver.mode or "").upper() in ("DIGL", "DIGU")
+
+    def _window_macros(self, rx):
+        return self.router.rtty_macros if self._macro_rtty(rx) else self.router.macros
+
+    def _tx_line(self, rx):
+        return self._tx_lines.setdefault(rx, qso.TxLog())
+
+    def _macro_stop(self):
+        self.router.stop_macros()
+        for line in self._tx_lines.values():
+            line.stop(qso.now())
+
+    def _qso(self, rx):
+        return self._qsos.setdefault(rx, qso.Qso())
+
+    def _window_cell(self, rx):
+        """(receiver, rx index) the window's macros are sent on, or (None, index)."""
+        if rx is None:
+            radio, index = self.station.tx_radio(), self.station.tx[1]
+            return (radio.rx[index] if index < len(radio.rx) else None), index
+        return self._local_receiver(rx), rx
+
+    def _qso_frequency(self, rx):
+        """(transmit frequency in Hz of the signal, ADIF mode) or (None, mode)."""
+        receiver, _index = self._window_cell(rx)
+        if receiver is None:
+            return None, ""
+        mode = (receiver.mode or "").upper()
+        vfo = receiver.freq[1] if receiver.split else receiver.freq[0]
+        if mode in ("DIGL", "DIGU"):
+            return (rtty_gen.signal_khz(vfo, mode) * 1000.0 if vfo else None), "RTTY"
+        return vfo, "CW" if mode == "CW" else mode
+
+    def _qso_update(self, rx):
+        receiver, index = self._window_cell(rx)
+        if receiver is None or (rx is None and self.station.tx_radio().place != "local"):
+            return                              # the skimmers only listen on the local radio
+        call, nrs = macro_text.station(index, receiver.mode, self.cwskim_text, self.rtty_text)
+        self._qso(rx).update(receiver.freq[0], call, nrs, qso.now())
+
+    def _qso_note(self, rx):
+        q = self._qso(rx)
+        hz, mode = self._qso_frequency(rx)
+        if q.call and hz and self.qso_log.worked(q.call, hz, mode) and "press again" not in self.qso_log.status:
+            return "B4", True
+        status = self.qso_log.status
+        if not self._qso_cfg["nr"] and any("[EXCH]" in m.get("text", "")
+                                           for m in self._window_macros(rx) if isinstance(m, dict)):
+            return (status + ", " if status else "") + qso.NO_SERIAL, True
+        return status, "NOT" in status
+
+    def _set_nr(self, nr):
+        self._qso_cfg["nr"] = nr
+        d = load_settings()
+        d["qso"] = dict(d.get("qso", {}), nr=nr)
+        save_settings(d)
+
+    def _qso_save(self, rx):
+        q = self._qso(rx)
+        hz, mode = self._qso_frequency(rx)
+        sends_nr = any("[EXCH]" in m.get("text", "") for m in self._window_macros(rx) if isinstance(m, dict))
+        nr = self._qso_cfg["nr"] if sends_nr else ""
+        try:
+            if mode not in ("CW", "RTTY") or not hz:
+                raise ValueError("no frequency or mode to log")
+            adif = qso.build_adif(q.call, qso.utc_now(), hz, mode, self._qso_cfg["mycall"], self._qso_cfg["grid"],
+                                  stx=nr, srx=q.rcvd)
+        except ValueError as e:
+            self.qso_log.status = "NOT logged: %s" % e
+            return
+        if self.qso_log.save(adif, q.call + (" nr %s" % nr if nr else "")) is None:
+            return
+        self._log("QSO %s %s logged from the macro window" % (q.call, mode))
+        if nr:
+            self._set_nr(qso.next_nr(nr))
+        q.done(qso.now())
+
+    def _macro_line(self, rx):
+        self._qso_update(rx)
+        receiver, _index = self._window_cell(rx)
+        if receiver is not None:
+            self._tx_line(rx).tune(receiver.freq[0])
+        if rx is None:
+            return self._macro_cw_line()
+        receiver = self._local_receiver(rx)
+        if receiver is None:
+            return "", "no local receiver RX%d" % (rx + 1)
+        return macro_text.line(rx, receiver.mode, receiver.freq[0], self.cwskim_text, self.rtty_text)
 
     def _macro_cw_line(self):
-        """Makrofönstrets CW-textrad: texten från cwskims VFO-ruta (CWK-kedjan). Följer INTE TX-cellen utan den mottagare
+        """TX-rutans CW-textrad: texten från cwskims VFO-ruta (CWK-kedjan). Följer INTE TX-cellen utan den mottagare
         rutan lyssnar på (Ramnäs lokala radio, index `rx` i rutans svar, RX2 = 1), eftersom CW står på RX2 medan TX-cellen
         kan stå på RX1 (FT8). Raden visas medan den mottagaren står i CW."""
         self.cwskim_text.start()
         listens = self.cwskim_text.rx()
         listens = 1 if listens is None else listens
-        radio = next((r for r in self.station.radios if r.place == "local"), None)
+        radio = self._local_radio()
         if radio is None or listens >= len(radio.rx):
             return "", "CW text: no local radio receiver RX%d" % (listens + 1)
         if (radio.rx[listens].mode or "").upper() != "CW":
@@ -1376,34 +1594,91 @@ class Cockpit(QWidget):
         text, status = self.cwskim_text.status()
         return text, ("CW text: %s" % status) if status else None
 
-    def _macro_wf(self, width):
-        self.cwskim_text.wf_w = width
-        return self.cwskim_text.wf()
+    def _macro_wf(self, rx, width):
+        """Vattenfallet finns för den mottagare avkodaren lyssnar på; bredden är den största någon ruta vill ha."""
+        listens = self.cwskim_text.rx()
+        mine = rx is None or rx == (1 if listens is None else listens)
+        self._wf_widths[rx] = width if mine else 0
+        self.cwskim_text.wf_w = max(self._wf_widths.values())
+        return self.cwskim_text.wf() if mine else None
 
-    def _macro_snap(self, x, y, w, h):
+    def _macro_snap(self, rx, x, y, w, h):
         """Samma magnetiska snapping som huvudfönstret (kopplad till ontop)."""
-        return win_snap.snap("Macros", x, y, w, h) if self.ontop else (x, y)
+        return win_snap.snap(self._macro_title(rx), x, y, w, h) if self.ontop else (x, y)
 
-    def _save_macro_win_state(self, is_open):
+    def _save_macro_win_state(self, rx, is_open):
         d = load_settings()
         state = {"open": is_open}
-        if self._macro_win is not None:
-            state.update(x=self._macro_win.x(), y=self._macro_win.y(), w=self._macro_win.width(),
-                         h=self._macro_win.height(), wf=self._macro_win.wf_on)
-        d["macro_window"] = state
+        win = self._macro_wins.get(rx)
+        if win is not None:
+            state.update(x=win.x(), y=win.y(), w=win.width(), h=win.height(), wf=win.wf_on)
+        d[self._macro_key(rx)] = state
         save_settings(d)
 
-    def _macro_win_closed(self):
+    def _macro_win_closed(self, rx):
         """Fönstret stängs av användaren (öppet = nej) eller av att programmet avslutas
         (öppet = ja, så att det öppnas igen vid nästa start)."""
-        self._save_macro_win_state(self._closed)
-        self.cw_text.set_target(None)
-        self._macro_win = None
+        self._save_macro_win_state(rx, self._closed)
+        self._macro_wins.pop(rx, None)
+        self._wf_widths.pop(rx, None)
 
-    def _macro_play(self, n):
-        r = self.router.play_slot(n)
+    def _macro_play(self, n, rx=None):
+        rtty = self._macro_rtty(rx)
+        radio = self._local_radio() if rx is not None else None
+        if rx is not None and radio is None:
+            self._log("F%d: no local radio" % n)
+            return
+        if (rx is not None or rtty) and self.bridge.ptt_active:
+            self._log("F%d: not during WSJT-X transmission" % n)
+            return
+        q = self._qso(rx)
+        macros = self._window_macros(rx)
+        raw = macros[n - 1]["text"] if 0 < n <= len(macros) and isinstance(macros[n - 1], dict) else ""
+        values = {"mycall": self._qso_cfg["mycall"], "call": q.call, "nr": self._qso_cfg["nr"]}
+        text, save, clear, needs_call = qso.fill(raw, **values)
+        if needs_call and not q.call and not (self.router.voice_keyer.active and not rtty):   # voice: press = stop
+            self.qso_log.status = "F%d NOT sent: no call" % n
+            return
+        # an auto-filled call is logged only after something else was sent to it, or on a second press
+        confirmed = q.locked is not None or q.typed_call or not q.call
+        held = "F%d: %s NOT logged, press again to log" % (n, q.call)
+        if raw and not text:                    # only actions, nothing to send
+            if save and not confirmed:
+                q.lock(qso.now())
+                self.qso_log.status = held
+                return
+            if save:
+                self._qso_save(rx)
+            if clear:
+                q.clear()
+            return
+        if not text.upper().startswith("CQ"):   # calling CQ starts no QSO
+            q.lock(qso.now())
+        play = self.router.play_rtty if rtty else self.router.play_slot
+        r = play(n, values=values) if rx is None else play(n, radio.key, rx, values=values)
         if r["kind"] == "none":
             self._log("F%d: %s" % (n, r["text"]))
+            self.qso_log.status = "F%d NOT sent: %s" % (n, r["text"])
+            return
+        if r["kind"] == "stopped":
+            self._tx_line(rx).stop(qso.now())
+        else:
+            sent = "voice: %s" % os.path.basename(r["text"]) if r["kind"] == "voice" else r.get("text", text)
+            self._tx_line(rx).sent(sent, r.get("seconds", 0.0), qso.utc_now(), qso.now())
+        if save and r["kind"] in ("cw", "rtty"):
+            if confirmed:
+                self._qso_save(rx)
+            else:
+                self.qso_log.status = held
+        if clear:
+            q.clear()
+
+    def _save_rtty_macros(self, macros):
+        self.router.rtty_macros = normalize_macros(macros)
+        d = load_settings()
+        d["rtty_macros"] = self.router.rtty_macros
+        save_settings(d)
+        self._log("RTTY macros saved")
 
     def _save_macros(self, macros):
         self.router.macros = normalize_macros(macros)
@@ -1927,6 +2202,7 @@ class Cockpit(QWidget):
             self.hotkeys.stop()
             self.cw_text.stop()
             self.cwskim_text.stop()
+            self.rtty_text.stop()
             self.router.stop()
             self.control.stop()
             self.bridge.stop()
@@ -1940,7 +2216,7 @@ class Cockpit(QWidget):
                     self.hid.close()
                 except Exception:
                     pass
-            for w in (self._cw_win, self._panel_win, self._about_win, self._macro_win):
+            for w in (self._cw_win, self._panel_win, self._about_win, *list(self._macro_wins.values())):
                 if w is not None:
                     w.close()
         event.accept()
@@ -1967,8 +2243,7 @@ class Cockpit(QWidget):
             self.setMinimumSize(self.minimumSizeHint())
         self.show()
         set_topmost(self, self.ontop)
-        if load_settings().get("macro_window", {}).get("open"):
-            self._open_macro_window()
+        self._restore_macro_windows()
 
 
 def run():

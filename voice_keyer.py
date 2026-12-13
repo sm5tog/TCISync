@@ -206,6 +206,31 @@ class VoiceKeyer:
             return
         threading.Thread(target=self._run, args=(path, target), daemon=True).start()
 
+    def play_samples(self, x, rate, label, target):
+        """Sends generated audio (RTTY) the same way as a voice file, without processing."""
+        if self.active:
+            self.abort()
+            return
+        threading.Thread(target=self._run, args=(label, target, (x, rate)), daemon=True).start()
+
+    def extend(self, x, rate, target, keep):
+        """Replaces the running generated audio by x, whose first keep samples are what was queued before (same
+        phase), so that the new part follows without a break. False if nothing suitable is running."""
+        with self._lock:
+            p = self._play
+            if (p is None or not p["generated"] or p["done"].is_set() or p["rate"] != rate
+                    or (p["key"], p["rx"]) != tuple(target[:2])):
+                return False
+            if p["out"] is not None:
+                p["out"] = resample(x, rate, p["out_rate"])
+                p["pos"] = min(p["pos"], int(keep * p["out_rate"] / float(rate)))
+                p["tail"] = 0
+            p["x"] = x
+        more = getattr(self._monitor, "extend_samples", None)
+        if more is not None:
+            more(x, rate, keep)
+        return True
+
     def duration(self, path):
         """Length of the (processed) file in seconds. Loads and caches the file."""
         x, rate = self._load(path)
@@ -222,10 +247,11 @@ class VoiceKeyer:
         self._cache[path] = (mtime, x, rate)
         return x, rate
 
-    def _run(self, path, target=None):
+    def _run(self, path, target=None, samples=None):
         name = os.path.basename(path)
+        kind = "Voice macro" if samples is None else "RTTY"
         try:
-            x, rate = self._load(path)
+            x, rate = samples or self._load(path)
         except Exception as e:
             self._log("Voice macro: cannot read %s: %s" % (path, e))
             return
@@ -235,7 +261,8 @@ class VoiceKeyer:
             self._log("Voice macro: no connection to %s" % radio_name)
             return
         p = {"key": key, "rx": rx, "x": x, "rate": rate, "pos": 0, "out": None,
-             "out_rate": None, "tail": 0, "chrono": 0, "aborted": False, "done": threading.Event()}
+             "out_rate": None, "tail": 0, "chrono": 0, "aborted": False, "done": threading.Event(),
+             "generated": samples is not None}
 
         def on_raw(_key, msg):
             if isinstance(msg, bytes):
@@ -253,16 +280,15 @@ class VoiceKeyer:
                 started_audio = True
                 p["done"].wait(AUDIO_LEAD_S)
             link.send("TRX:%d,true,tci;" % rx)
-            self._log("Voice macro: %s (%.1f s, sending on %s RX%d)"
-                      % (name, len(x) / float(rate), radio_name, rx + 1))
+            self._log("%s: %s (%.1f s, sending on %s RX%d)"
+                      % (kind, name, len(x) / float(rate), radio_name, rx + 1))
             t0 = time.monotonic()
-            duration = len(x) / float(rate)
             while not p["done"].wait(0.1):
                 elapsed = time.monotonic() - t0
                 if p["chrono"] == 0 and elapsed > CHRONO_GIVE_UP_S:
                     self._log("Voice macro: no TX_CHRONO from %s, stopped" % radio_name)
                     break
-                if elapsed > duration + CHRONO_GIVE_UP_S + 1.0:
+                if elapsed > len(p["x"]) / float(rate) + CHRONO_GIVE_UP_S + 1.0:     # x grows when queued
                     break
         finally:
             if on_raw in link.raw_listeners:
@@ -283,6 +309,10 @@ class VoiceKeyer:
             return
         h = list(_HEADER.unpack_from(msg, 0))
         rate, fmt, length, channels = h[1], h[2], h[5], max(1, h[7])
+        with self._lock:                                  # extend() replaces the audio from the GUI thread
+            self._send_chunk(p, link, h, rate, fmt, length, channels)
+
+    def _send_chunk(self, p, link, h, rate, fmt, length, channels):
         if p["out_rate"] != rate:
             p["pos"] = int(p["pos"] * rate / float(p["out_rate"])) if p["out_rate"] else 0
             p["out"] = resample(p["x"], p["rate"], rate)

@@ -72,6 +72,12 @@ class CwskimTextReader:
         with self._lock:
             return (self._data or {}).get("rx")
 
+    def qso(self):
+        """(anrop, [(tid, nummer)]) på rutans frekvens enligt skimmern."""
+        with self._lock:
+            d = self._data if self._data is not None and time.monotonic() - self._t <= STALE_S else None
+        return ((d or {}).get("call", ""), (d or {}).get("nrs", []))
+
     def status(self):
         """(text, statusrad eller None)."""
         with self._lock:

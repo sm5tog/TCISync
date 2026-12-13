@@ -26,11 +26,13 @@ import time
 from cw_keyer import DEFAULT_CW_SETTINGS, IambicKeyer, MacroKeyer, StraightKeyer, cw_seconds
 from sidetone import Sidetone
 from voice_keyer import VoiceKeyer
+import rtty_gen
+import qso
 
 VOICE_MODES = {"LSB", "USB", "AM", "SAM", "DSB", "NFM", "FM", "WFM"}
 DIGITAL_MODES = {"DIGL", "DIGU", "DRM", "SPEC"}
 from panel_functions import (DEFAULT_BACKLIGHT, DEFAULT_LED_MAP, DEFAULT_MACROS, DEFAULT_PANEL_MAP,
-                             normalize_macros)
+                             DEFAULT_RTTY_MACROS, normalize_macros)
 
 
 def _auto_sidetone_output_name():
@@ -65,6 +67,8 @@ def clamp(v, lo, hi):
 
 
 class EncoderRouter:
+    qso_values = {"mycall": "SM5K"}      # macro placeholders outside the macro windows (no other call)
+
     def __init__(self, station, links, log=None, cw_settings=None, panel_map=None,
                  led_map=None, backlight_on=None, macros=None):
         """cw_settings (valfri dict) -> pitch_hz/ramp_ms (Sidetone) och
@@ -87,6 +91,7 @@ class EncoderRouter:
         self.backlight_on = DEFAULT_BACKLIGHT if backlight_on is None else backlight_on
         # Makrolistan (MACRO_COUNT platser, {"label","text","voice"}), se panel_functions.
         self.macros = normalize_macros(DEFAULT_MACROS if macros is None else macros)
+        self.rtty_macros = normalize_macros(DEFAULT_RTTY_MACROS)
         self._acc = {"vfo_main": 0, "knob_left": 0, "knob_center": 0, "knob_right": 0}
         self._ts = {}
         self._sent = {}   # tag -> senast skickade värde (för äkta eko-jämförelse, se _guard/_echoed)
@@ -656,7 +661,7 @@ class EncoderRouter:
         return {"kind": "cw", "seconds": round(cw_seconds(text, radio.wpm or WPM_PRESET), 2),
                 "text": text}
 
-    def play_slot(self, n, radio_key=None, rx=None):
+    def play_slot(self, n, radio_key=None, rx=None, values=None):
         """Makroplats n (1-MACRO_COUNT) i self.macros. Används av makrofönstret, F1-F3,
         E-Coder-knappar med funktionen "macro" och styrgränssnittet."""
         if not 1 <= n <= len(self.macros):
@@ -664,7 +669,51 @@ class EncoderRouter:
         m = self.macros[n - 1]
         if not m["text"] and not m["voice"]:
             return {"kind": "none", "seconds": 0.0, "text": "macro %d is empty" % n}
-        return self.play_macro(m["text"], m["voice"], radio_key, rx)
+        return self.play_macro(qso.fill(m["text"], **(values or self.qso_values))[0], m["voice"], radio_key, rx)
+
+    def play_rtty(self, n, radio_key=None, rx=None, values=None):
+        """RTTY macro slot n (self.rtty_macros) as AFSK on the given cell (default: the TX cell). Only from a click
+        in a macro window. Refused outside the RTTY parts of the bands. Same return value as play_macro."""
+        def no(text):
+            return {"kind": "none", "seconds": 0.0, "text": text}
+
+        running = getattr(self, "_rtty", None) if self.voice_keyer.active else None   # (cell, text, samples)
+        if self.voice_keyer.active and running is None:
+            self.voice_keyer.abort()      # a voice macro is playing: stop it
+            return {"kind": "stopped", "seconds": 0.0, "text": "stopped"}
+        text = self.rtty_macros[n - 1]["text"] if 1 <= n <= len(self.rtty_macros) else ""
+        text = qso.fill(text, **(values or self.qso_values))[0]
+        if not text:
+            return no("RTTY macro %d is empty" % n)
+        radio = self.station.by_key(radio_key) if radio_key else self.station.tx_radio()
+        rxi = self.station.tx[1] if rx is None else rx
+        if radio is None or not 0 <= rxi < radio.rx_count:
+            return no("no such receiver")
+        receiver = radio.rx[rxi]
+        mode = (receiver.mode or "").upper()
+        if mode not in ("DIGL", "DIGU"):
+            return no("RTTY needs DIGL or DIGU, not %s" % (mode or "?"))
+        vfo = receiver.freq[1] if receiver.split else receiver.freq[0]
+        if not vfo:
+            return no("transmit frequency unknown")
+        khz = rtty_gen.signal_khz(vfo, mode)
+        if not rtty_gen.in_rtty_segment(khz):
+            return no("%.1f kHz is outside the RTTY part of the band, not sent" % khz)
+        cell = (radio.key, rxi)
+        if running is not None:           # another press while sending: queue it after what is being sent
+            if running[0] != cell:
+                return no("RTTY is being sent on another receiver")
+            full = running[1] + " " + text
+            x, rate = rtty_gen.audio(full, mode)
+            keep = running[2] - int(rtty_gen.IDLE_S * rate) - 1          # before the old closing idle tone
+            if not self.voice_keyer.extend(x, rate, cell, keep):
+                return no("transmission just ended, press again")
+            self._rtty = (cell, full, len(x))
+            return {"kind": "rtty", "seconds": round((len(x) - running[2]) / float(rate), 2), "text": text}
+        x, rate = rtty_gen.audio(text, mode)
+        self._rtty = (cell, text, len(x))
+        self.voice_keyer.play_samples(x, rate, text, (radio.key, rxi, radio.name))
+        return {"kind": "rtty", "seconds": round(len(x) / float(rate), 2), "text": text}
 
     def stop_macros(self):
         """Stoppar röstmakro och CW-makro (även CW_MACROS som radion nycklar själv)."""

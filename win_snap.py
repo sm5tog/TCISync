@@ -12,6 +12,7 @@ TITLE_PREFIXES = (
     "SM5K WRC Rotator Control",
     "SM5K SPE Tuner Klient",
     "TCISync (by SM5K)",       # makrofönstret snäpper mot huvudfönstret
+    "Macros",                  # makrofönstren (RX1, RX2, TX) snäpper mot varandra
 )
 SNAP_DIST = 12
 

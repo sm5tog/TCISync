@@ -152,6 +152,17 @@ class Sidetone:
             self._clip = clip
             self._clip_pos = 0
 
+    def extend_samples(self, samples, rate, keep):
+        """The running clip grew: its first keep samples are unchanged, playback continues."""
+        from voice_keyer import resample
+        clip = resample(np.asarray(samples, dtype=np.float32), rate, self._sr)
+        with self._lock:
+            if self._clip is not None:
+                self._clip_pos = min(self._clip_pos, int(keep * self._sr / float(rate)))
+            else:
+                self._clip_pos = int(keep * self._sr / float(rate))
+            self._clip = clip
+
     def stop_samples(self):
         with self._lock:
             self._clip = None

@@ -39,9 +39,13 @@ def button_text(n, macro):
 class MacroWindow(QWidget):
     def __init__(self, parent, play, stop, get_macros, save_macros, on_close=None,
                  snap=None, on_moved=None, border_color="#555555", cw_line=None,
-                 dim_color="#888888", wf=None, wf_on=False, on_state=None):
+                 dim_color="#888888", wf=None, wf_on=False, on_state=None, title="Macros", info=None, is_rtty=None, save_rtty=None, qso_row=None, tx_line=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
-        self.setWindowTitle("Macros")
+        self.setWindowTitle(title)
+        self._info = info
+        self._is_rtty = is_rtty or (lambda: False)
+        self._save_rtty = save_rtty
+        self._shown_macros = None
         self.setObjectName("macroWindow")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet("#macroWindow{border:1px solid %s}" % border_color)
@@ -69,6 +73,9 @@ class MacroWindow(QWidget):
         esc.setToolTip("Stop the macro that is playing (Esc)")
         esc.clicked.connect(lambda: self._stop())
         top.addWidget(esc)
+        self._head = QLabel()
+        self._head.setStyleSheet("font-weight:bold")
+        top.addWidget(self._head)
         top.addStretch(1)
         self._wf_btn = QPushButton("WF")
         self._wf_btn.setCheckable(True)
@@ -99,6 +106,10 @@ class MacroWindow(QWidget):
             grid.addWidget(b, i // PER_ROW, i % PER_ROW)
             self._buttons.append(b)
         outer.addLayout(grid)
+        self._qso_row = qso_row
+        if qso_row is not None:
+            outer.addWidget(qso_row)
+        self._tx_merge = tx_line                    # tx_line(received text) -> the text with own transmissions in it
 
         self._on_state = on_state
         self._wf_src = wf                           # wf(width) -> (ppm, [(tecken, x, cc)]) eller None
@@ -137,12 +148,14 @@ class MacroWindow(QWidget):
         self.refresh()
 
     def refresh(self):
-        for i, (b, m) in enumerate(zip(self._buttons, self._get_macros())):
+        self._shown_macros = [dict(m) for m in self._get_macros()]
+        rtty = self._is_rtty()
+        for i, (b, m) in enumerate(zip(self._buttons, self._shown_macros)):
             b.setText(button_text(i + 1, m))
             b.setEnabled(bool(m["text"] or m["voice"]))
             tip = []
             if m["text"]:
-                tip.append("CW: %s" % m["text"])
+                tip.append("%s: %s" % ("RTTY" if rtty else "CW", m["text"]))
             if m["voice"]:
                 tip.append("Voice: %s" % os.path.basename(m["voice"]))
             b.setToolTip("\n".join(tip))
@@ -217,7 +230,15 @@ class MacroWindow(QWidget):
             self._size_timer.start()
 
     def _update_cw(self):
+        if self._info is not None:
+            self._head.setText(self._info())
+        if self._get_macros() != self._shown_macros:      # the mode changed between CW and RTTY
+            self.refresh()
         text, status = self._cw_line()
+        if self._qso_row is not None:
+            self._qso_row.refresh()               # after cw_line, which updates the QSO
+        if self._tx_merge is not None:
+            text = self._tx_merge(text)
         self._update_wf(self._wf_btn.isChecked() and (status is None or "audio" in (status or "")))
         shown = (text, status)
         if shown == self._cw_shown:
@@ -225,14 +246,14 @@ class MacroWindow(QWidget):
         self._cw_shown = shown
         sb = self._cw.verticalScrollBar()
         at_end = sb.value() >= sb.maximum() - 2
+        pos = sb.value()                           # setPlainText hoppar till toppen
         if status:
             self._cw.setStyleSheet("background:transparent;color:%s" % self._dim_color)
             self._cw.setPlainText(status if not text else "%s\n%s" % (text, status))
         else:
             self._cw.setStyleSheet("background:transparent")
             self._cw.setPlainText(text)
-        if at_end:
-            sb.setValue(sb.maximum())              # följer senaste texten, men inte om du scrollat upp
+        sb.setValue(sb.maximum() if at_end else pos)   # följer senaste texten, stannar kvar om du scrollat upp
 
     def showEvent(self, event):
         if self._cw_line is not None:
@@ -254,11 +275,13 @@ class MacroWindow(QWidget):
             self._editor.raise_()
             return
         dlg = QDialog(self, Qt.Dialog | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
-        dlg.setWindowTitle("Edit macros")
+        rtty = self._is_rtty()                      # the list that is shown now is the one edited
+        dlg.setWindowTitle("Edit RTTY macros" if rtty else "Edit macros")
         self._editor = dlg
         grid = QGridLayout()
         grid.setHorizontalSpacing(6)
-        for col, text in ((1, "Label"), (2, "CW text"), (3, "Voice file (wav, SSB/AM/FM)")):
+        columns = [(1, "Label"), (2, "RTTY text" if rtty else "CW text")]
+        for col, text in columns + ([] if rtty else [(3, "Voice file (wav, SSB/AM/FM)")]):
             grid.addWidget(QLabel(text), 0, col)
         rows = []
         for i, m in enumerate(self._get_macros()):
@@ -275,13 +298,17 @@ class MacroWindow(QWidget):
             browse.clicked.connect(lambda _=False, v=voice: self._browse(dlg, v))
             grid.addWidget(label, r, 1)
             grid.addWidget(text, r, 2)
-            grid.addWidget(voice, r, 3)
-            grid.addWidget(browse, r, 4)
+            if rtty:
+                voice.hide()
+                browse.hide()
+            else:
+                grid.addWidget(voice, r, 3)
+                grid.addWidget(browse, r, 4)
             rows.append((label, text, voice))
 
         def on_ok():
-            self._save_macros([{"label": l.text().strip(), "text": t.text().strip(),
-                                "voice": v.text().strip()} for l, t, v in rows])
+            save = self._save_rtty if rtty else self._save_macros
+            save([{"label": l.text().strip(), "text": t.text().strip(), "voice": v.text().strip()} for l, t, v in rows])
             self.refresh()
             dlg.close()
 
