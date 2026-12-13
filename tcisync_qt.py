@@ -1076,6 +1076,11 @@ class Cockpit(QWidget):
         """{"cmd": "play_rtty", "slot": 1-12, "port": 40001, "rx": 0}: RTTY-makrot mot given cell, samma spärrar som
         från makrofönstret (DIGL/DIGU och bandets RTTY-del, se EncoderRouter.play_rtty)."""
         slot, port, rx = req.get("slot"), req.get("port"), req.get("rx")
+        text = req.get("text")                    # fri text i stället för en makroplats (fjärrsidan)
+        if text is not None:
+            if not isinstance(text, str) or not text.strip() or len(text) > 80:
+                return {"ok": False, "error": "text must be 1-80 characters"}
+            slot = 0
         if not isinstance(slot, int) or isinstance(slot, bool):
             return {"ok": False, "error": "slot must be an integer"}
         if rx is not None and (not isinstance(rx, int) or isinstance(rx, bool)):
@@ -1088,7 +1093,7 @@ class Cockpit(QWidget):
             radio = match[0]
         if self.bridge.ptt_active:
             return {"ok": False, "error": "not during WSJT-X transmission"}
-        r = self.router.play_rtty(slot, radio, rx)
+        r = self.router.play_rtty(slot, radio, rx) if text is None else self.router.play_rtty(slot, radio, rx, text=text)
         if r["kind"] == "none":
             return {"ok": False, "error": r["text"]}
         return {"ok": True, "kind": r["kind"], "seconds": r["seconds"]}

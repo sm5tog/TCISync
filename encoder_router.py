@@ -671,7 +671,7 @@ class EncoderRouter:
             return {"kind": "none", "seconds": 0.0, "text": "macro %d is empty" % n}
         return self.play_macro(qso.fill(m["text"], **(values or self.qso_values))[0], m["voice"], radio_key, rx)
 
-    def play_rtty(self, n, radio_key=None, rx=None, values=None):
+    def play_rtty(self, n, radio_key=None, rx=None, values=None, text=None):
         """RTTY macro slot n (self.rtty_macros) as AFSK on the given cell (default: the TX cell). Only from a click
         in a macro window. Refused outside the RTTY parts of the bands. Same return value as play_macro."""
         def no(text):
@@ -681,7 +681,8 @@ class EncoderRouter:
         if self.voice_keyer.active and running is None:
             self.voice_keyer.abort()      # a voice macro is playing: stop it
             return {"kind": "stopped", "seconds": 0.0, "text": "stopped"}
-        text = self.rtty_macros[n - 1]["text"] if 1 <= n <= len(self.rtty_macros) else ""
+        if text is None:
+            text = self.rtty_macros[n - 1]["text"] if 1 <= n <= len(self.rtty_macros) else ""
         text = qso.fill(text, **(values or self.qso_values))[0]
         if not text:
             return no("RTTY macro %d is empty" % n)
