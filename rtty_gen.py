@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""rtty_gen.py - RTTY transmit audio: macro text -> Baudot (ITA2, US figures) -> AFSK samples, and the check
-that the transmit frequency is in the RTTY part of a band. Pure functions, no TCI.
+"""rtty_gen.py - RTTY transmit audio: macro text -> Baudot (ITA2, US figures) -> AFSK samples. Also knows the RTTY parts
+of the bands (not used as a transmit lock). Pure functions, no TCI.
 
 45.45 baud, 170 Hz shift, tones centred on 2210 Hz. Mark is the higher radio frequency: in DIGU that is the
 higher audio tone (2295), in DIGL the lower one (2125)."""

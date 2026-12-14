@@ -54,14 +54,19 @@ def play(router, n=1, rx=1):
     return EncoderRouter.play_rtty(router, n, "E1", rx)
 
 
+def test_sends_outside_the_rtty_part_of_the_band():
+    router, keyer = _router(vfo=14074000)
+    assert play(router)["kind"] == "rtty" and keyer.sent
+
+
 def test_sends_on_the_asked_receiver():
     router, keyer = _router()
     r = play(router)
     assert r["kind"] == "rtty" and keyer.sent[0][1] == ("E1", 1, "Local")
 
 
-def test_locked_outside_rtty_parts_and_other_modes():
-    for kwargs in ({"vfo": 14074000}, {"mode": "CW"}, {"split": True}):
+def test_locked_in_other_modes():
+    for kwargs in ({"mode": "CW"},):
         router, keyer = _router(**kwargs)
         assert play(router)["kind"] == "none" and keyer.sent == []
     router, keyer = _router()

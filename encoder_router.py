@@ -673,7 +673,7 @@ class EncoderRouter:
 
     def play_rtty(self, n, radio_key=None, rx=None, values=None, text=None):
         """RTTY macro slot n (self.rtty_macros) as AFSK on the given cell (default: the TX cell). Only from a click
-        in a macro window. Refused outside the RTTY parts of the bands. Same return value as play_macro."""
+        in a macro window. Same return value as play_macro."""
         def no(text):
             return {"kind": "none", "seconds": 0.0, "text": text}
 
@@ -698,8 +698,6 @@ class EncoderRouter:
         if not vfo:
             return no("transmit frequency unknown")
         khz = rtty_gen.signal_khz(vfo, mode)
-        if not rtty_gen.in_rtty_segment(khz):
-            return no("%.1f kHz is outside the RTTY part of the band, not sent" % khz)
         cell = (radio.key, rxi)
         if running is not None:           # another press while sending: queue it after what is being sent
             if running[0] != cell:
