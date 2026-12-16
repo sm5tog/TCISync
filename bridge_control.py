@@ -18,6 +18,12 @@ Protokoll (en JSON-rad per begäran och per svar, UTF-8, avslutad med \\n):
     {"cmd": "get_settings"}  {"cmd": "set_setting", "key": "break_in_ms", "value": "400"}
     {"cmd": "bridge", "on": true}  {"cmd": "reconnect", "port": 40001}
     {"cmd": "stop_macro"}
+    {"cmd": "set_tx", "port": 40001, "rx": 0, "vfo": "a"}                 (flytta TX; nekas under sändning)
+    {"cmd": "set_ear", "port": 40001, "rx": 0, "vfo": "a"}                (flytta örat)
+    {"cmd": "set_sync", "key": "on", "value": true}                       (synkraden; key on/vfo/mod/vfob/rit/filter)
+    {"cmd": "copy_freq", "from": "ramnas", "to": "blecket"}               (knapparna Freq)
+    play_macro och play_rtty tar "call" (motstationen); ett makro med [CALL] utan anrop sänds inte
+    status svarar även med ear_cell och tx_cell: {"port", "rx", "vfo", "connected"}
 Svar: {"ok": true, ...} eller {"ok": false, "error": "text"}. Okänd rad eller trasig JSON ger
 {"ok": false, "error": ...} och anslutningen lever kvar.
 """

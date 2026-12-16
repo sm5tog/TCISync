@@ -43,6 +43,7 @@ from sync import Sync
 from tci_bridge import TciBridge, DEFAULT_PORT as BRIDGE_DEFAULT_PORT
 from bridge_router import Mapping, companion_rx, local_cell_rx
 from bridge_control import ControlServer, DEFAULT_PORT as CONTROL_DEFAULT_PORT
+import tx_cells
 from hotkeys import MacroHotkeys
 from macro_window import MacroWindow
 from cw_text import CwTextReader
@@ -1069,10 +1070,30 @@ class Cockpit(QWidget):
             radio = match[0]
         if self.bridge.ptt_active:
             return {"ok": False, "error": "not during WSJT-X transmission"}
-        r = self.router.play_slot(slot, radio, rx)
-        if r["kind"] == "none":
-            return {"ok": False, "error": r["text"]}
-        return {"ok": True, "kind": r["kind"], "seconds": r["seconds"]}
+        macros = self.router.macros
+        raw = macros[slot - 1]["text"] if 1 <= slot <= len(macros) else ""
+        return self._control_send(req, raw, radio, macros, lambda values: self.router.play_slot(
+            slot, radio, rx, values=values))
+
+    def _control_send(self, req, raw, radio_key, macros, play):
+        """Sends a macro for the control interface and does its [SAVE] and [CLEAR], like the macro window."""
+        values, error = self._control_values(req, raw)
+        if error:
+            return error
+        text, save, clear, _needs_call = qso.fill(raw, **values)
+        if raw and not text and (save or clear):            # only actions, nothing to send
+            reply = {"ok": True, "kind": "logged", "seconds": 0.0}
+        else:
+            r = play(values)
+            if r["kind"] == "none":
+                return {"ok": False, "error": r["text"]}
+            reply = {"ok": True, "kind": r["kind"], "seconds": r["seconds"]}
+            save = save and r["kind"] in ("cw", "rtty")
+        if clear:
+            reply["clear"] = True
+        if save:
+            reply.update(self._control_log(req, radio_key, macros))
+        return reply
 
     def _control_play_rtty(self, req):
         """{"cmd": "play_rtty", "slot": 1-12, "port": 40001, "rx": 0}: RTTY-makrot mot given cell, samma spärrar som
@@ -1095,10 +1116,51 @@ class Cockpit(QWidget):
             radio = match[0]
         if self.bridge.ptt_active:
             return {"ok": False, "error": "not during WSJT-X transmission"}
-        r = self.router.play_rtty(slot, radio, rx) if text is None else self.router.play_rtty(slot, radio, rx, text=text)
-        if r["kind"] == "none":
-            return {"ok": False, "error": r["text"]}
-        return {"ok": True, "kind": r["kind"], "seconds": r["seconds"]}
+        macros = self.router.rtty_macros
+        source = text if text is not None else macros[slot - 1]["text"] if 1 <= slot <= len(macros) else ""
+        return self._control_send(req, source, radio, macros, lambda values:
+                                  self.router.play_rtty(slot, radio, rx, values=values) if text is None else
+                                  self.router.play_rtty(slot, radio, rx, values=values, text=text))
+
+    def _control_values(self, req, text):
+        """(makrovärden, None) med motstationen ur "call", eller (None, felsvar). Ett makro med [CALL] utan anrop
+        sänds inte, samma regel som i makrofönstret."""
+        call = str(req.get("call") or "").strip().upper()[:20]
+        values = {"mycall": self._qso_cfg["mycall"], "call": call, "nr": self._qso_cfg["nr"]}
+        if not call and qso.fill(text, **values)[3] and not self.router.voice_keyer.active:
+            return None, {"ok": False, "error": "no call: the macro needs the other station's call sign"}
+        return values, None
+
+    def _control_sync(self):
+        return {"on": bool(self.station.sync_mode), "vfo": bool(self.sync.sync_vfo), "mod": bool(self.sync.sync_mod),
+                "vfob": bool(self.sync.sync_vfob), "rit": bool(self.sync.sync_rit),
+                "filter": bool(self.sync.sync_filter)}
+
+    def _control_set_sync(self, req):
+        """{"cmd": "set_sync", "key": "on"|"vfo"|"mod"|"vfob"|"rit"|"filter", "value": bool}: synkraden."""
+        key, value = req.get("key"), req.get("value")
+        if not isinstance(value, bool) or key not in ("on", "vfo", "mod", "vfob", "rit", "filter"):
+            return {"ok": False, "error": "unknown sync setting"}
+        if key == "on":
+            if value != self.station.sync_mode:
+                self._on_sync_toggle()
+        else:
+            setattr(self.sync, "sync_" + key, value)
+            box = getattr(self, "_sync_checks", {}).get(key)
+            if box is not None:
+                box.setChecked(value)
+        return {"ok": True, "sync": self._control_sync()}
+
+    def _control_copy_freq(self, req):
+        """{"cmd": "copy_freq", "from": "ramnas", "to": "blecket"}: knapparna Freq."""
+        src, dst = req.get("from"), req.get("to")
+        if self.bridge.ptt_active:
+            return {"ok": False, "error": "not during transmission"}
+        cells = self._bridge_cells()
+        if src == dst or src not in cells or dst not in cells:
+            return {"ok": False, "error": "unknown place"}
+        ok, text = self.bridge.copy_frequency(cells[src][0], cells[src][1], cells[dst][0], cells[dst][1])
+        return {"ok": True} if ok else {"ok": False, "error": text}
 
     def _control_macros(self):
         """{"cmd": "macros"}: etikett och text för CW/röst- och RTTY-makrona, för fjärrsidans knappar."""
@@ -1184,25 +1246,42 @@ class Cockpit(QWidget):
             return {"ok": True} if keyer.feed_live(x) else {"ok": False, "error": "microphone is not transmitting"}
         return {"ok": False, "error": "unknown action"}
 
+    def _radio_connected(self, radio):
+        return self.links[radio.key].is_connected
+
     def _control_exec(self, req):
         """GUI-tråden. status | macros | set_place | set_rx | set_dial | play_macro | play_rtty | stop_macro."""
         cmd = req.get("cmd")
         if cmd == "status":
             comp = self._control_companion("ramnas")
-            return {"ok": True, "version": VERSION, "bridge_running": self.bridge.running,
+            return {**tx_cells.status(self.station, self._radio_connected), "ok": True, "version": VERSION, "bridge_running": self.bridge.running,
                     "client_connected": self.bridge.client_connected, "ptt": self.bridge.ptt_active,
                     "rx": self._bridge_rx, "tx": self._bridge_tx, "dial_hz": self.bridge.rx_dial(),
                     "ramnas_rx1_hz": self.bridge.cell_dial(*comp) if comp else None,
                     "switch_audio_ms": self.bridge.switch_stats(),
+                    "serial": {"cw": self._serial(self.router.macros), "rtty": self._serial(self.router.rtty_macros)},
+                    "log_status": self.qso_log.status,
                     "radios": [{"name": r.name, "port": r.port, "connected": self.links[r.key].is_connected}
                                for r in self.station.radios],
                     "places": sorted(self._bridge_cells()),
+                    "sync": self._control_sync(),
                     "mic_enabled": load_settings().get("mic_tx") is True,
                     "mic_live": self.router.voice_keyer.live}
+        if cmd in ("set_tx", "set_ear"):
+            reply = tx_cells.move(self.station, self.router, self.bridge, self._radio_connected, cmd[4:], req)
+            if reply["ok"]:
+                self._refresh()
+            return reply
         if cmd == "play_macro":
             return self._control_play_macro(req)
         if cmd == "play_rtty":
             return self._control_play_rtty(req)
+        if cmd == "log_qso":
+            return self._control_log_qso(req)
+        if cmd == "set_sync":
+            return self._control_set_sync(req)
+        if cmd == "copy_freq":
+            return self._control_copy_freq(req)
         if cmd == "macros":
             return self._control_macros()
         if cmd == "set_macro":
@@ -1623,7 +1702,9 @@ class Cockpit(QWidget):
 
     def _qso_frequency(self, rx):
         """(transmit frequency in Hz of the signal, ADIF mode) or (None, mode)."""
-        receiver, _index = self._window_cell(rx)
+        return self._signal_frequency(self._window_cell(rx)[0])
+
+    def _signal_frequency(self, receiver):
         if receiver is None:
             return None, ""
         mode = (receiver.mode or "").upper()
@@ -1658,23 +1739,76 @@ class Cockpit(QWidget):
 
     def _qso_save(self, rx):
         q = self._qso(rx)
-        hz, mode = self._qso_frequency(rx)
-        sends_nr = any("[EXCH]" in m.get("text", "") for m in self._window_macros(rx) if isinstance(m, dict))
-        nr = self._qso_cfg["nr"] if sends_nr else ""
+        if self._log_contact(self._window_cell(rx)[0], q.call, q.rcvd, self._window_macros(rx)):
+            q.done(qso.now())
+
+    def _serial(self, macros):
+        """The own serial number these macros send, or "" (none set, or no [EXCH] in them)."""
+        sends = any("[EXCH]" in m.get("text", "") for m in macros if isinstance(m, dict))
+        return self._qso_cfg["nr"] if sends else ""
+
+    def _log_contact(self, receiver, call, rcvd, macros, rst_sent="", rst_rcvd=""):
+        """Logs one QSO, the same for the macro window and the control interface. True when it was logged."""
+        hz, mode = self._signal_frequency(receiver)
+        nr = self._serial(macros)
         try:
             if mode not in ("CW", "RTTY") or not hz:
                 raise ValueError("no frequency or mode to log")
-            adif = qso.build_adif(q.call, qso.utc_now(), hz, mode, self._qso_cfg["mycall"], self._qso_cfg["grid"],
-                                  stx=nr, srx=q.rcvd)
+            adif = qso.build_adif(call, qso.utc_now(), hz, mode, self._qso_cfg["mycall"], self._qso_cfg["grid"],
+                                  stx=nr, srx=rcvd, rst_sent=rst_sent, rst_rcvd=rst_rcvd)
         except ValueError as e:
             self.qso_log.status = "NOT logged: %s" % e
-            return
-        if self.qso_log.save(adif, q.call + (" nr %s" % nr if nr else "")) is None:
-            return
-        self._log("QSO %s %s logged from the macro window" % (q.call, mode))
+            return False
+        if self.qso_log.save(adif, call + (" nr %s" % nr if nr else "")) is None:
+            return False
+        self._log("QSO %s %s logged" % (call, mode))
         if nr:
             self._set_nr(qso.next_nr(nr))
-        q.done(qso.now())
+        return True
+
+    def _control_log(self, req, radio_key, macros):
+        """Logs the QSO of a remote request ("call", "rx", "rst_sent", "rst_rcvd") on that receiver. The received
+        number is the one the macro window of the same receiver has heard for the same call."""
+        call = str(req.get("call") or "").strip().upper()[:20]
+        radio = self.station.by_key(radio_key) if radio_key else self.station.tx_radio()
+        index = self.station.tx[1] if req.get("rx") is None else req["rx"]
+        receiver = radio.rx[index] if radio is not None and 0 <= index < len(radio.rx) else None
+        local = self._local_radio()
+        q = self._qsos.get(index) if local is not None and radio is local else None
+        heard = q is not None and q.call == call
+        ok = self._log_contact(receiver, call, q.rcvd if heard else "", macros,
+                               str(req.get("rst_sent") or "").strip().upper()[:6],
+                               str(req.get("rst_rcvd") or "").strip().upper()[:6])
+        if ok and heard:
+            q.done(qso.now())
+        return {"ok": True, "logged": ok, "log_status": self.qso_log.status, "nr": self._qso_cfg["nr"]}
+
+    def _control_log_qso(self, req):
+        """{"cmd": "log_qso", "call": "SM0XYZ", "port": 40001, "rx": 0, "rst_sent": "", "rst_rcvd": ""}: log
+        like [SAVE] in a macro window, with the own serial counting up."""
+        radio_key, error = self._control_radio(req)
+        if error:
+            return error
+        rtty = self._signal_frequency_mode(req, radio_key) == "RTTY"
+        return self._control_log(req, radio_key, self.router.rtty_macros if rtty else self.router.macros)
+
+    def _signal_frequency_mode(self, req, radio_key):
+        radio = self.station.by_key(radio_key) if radio_key else self.station.tx_radio()
+        index = self.station.tx[1] if req.get("rx") is None else req["rx"]
+        receiver = radio.rx[index] if radio is not None and 0 <= index < len(radio.rx) else None
+        return self._signal_frequency(receiver)[1]
+
+    def _control_radio(self, req):
+        """(radio key or None, None) from "port", or (None, error reply). "rx" must be an integer or missing."""
+        rx, port = req.get("rx"), req.get("port")
+        if rx is not None and (not isinstance(rx, int) or isinstance(rx, bool)):
+            return None, {"ok": False, "error": "rx must be an integer"}
+        if port is None:
+            return None, None
+        match = [r.key for r in self.station.radios if r.port == port]
+        if not match:
+            return None, {"ok": False, "error": "no radio on TCI port %r" % (port,)}
+        return match[0], None
 
     def _macro_line(self, rx):
         self._qso_update(rx)

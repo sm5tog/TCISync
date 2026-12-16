@@ -21,6 +21,8 @@ class Receiver:
         self.split = False                 # SPLIT_ENABLE per mottagare (transceiver-index): TX på VFO B när på
         self.vfob_on = False               # RX_CHANNEL_ENABLE kanal 1 (dual-VFO/split-RX)
         self.listen = "A"                  # vilken VFO man hör: 'A' / 'B' / 'A,B'
+        self.trx_on = False                # TRX (sänder) ur radions eko
+        self.tune_on = False               # TUNE per mottagare ur radions eko
 
 
 class Radio:

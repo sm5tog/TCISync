@@ -165,7 +165,7 @@ def _field(name, value):
     return "<%s:%d>%s" % (name, len(str(value).encode("utf-8")), value)
 
 
-def build_adif(call, when, hz, mode, mycall, grid="", stx="", srx=""):
+def build_adif(call, when, hz, mode, mycall, grid="", stx="", srx="", rst_sent="", rst_rcvd=""):
     """ADIF record for Log4OM. ValueError on a bad call or a frequency outside the bands."""
     if not CALL_RE.match(call) or not 3 <= len(call) <= 20:
         raise ValueError("bad callsign %r" % call)
@@ -174,7 +174,8 @@ def build_adif(call, when, hz, mode, mycall, grid="", stx="", srx=""):
         raise ValueError("frequency outside the bands")
     date, clock = when.strftime("%Y%m%d"), when.strftime("%H%M%S")
     parts = [("CALL", call), ("QSO_DATE", date), ("TIME_ON", clock), ("QSO_DATE_OFF", date), ("TIME_OFF", clock),
-             ("FREQ", "%.6f" % (hz / 1e6)), ("BAND", band), ("MODE", mode), ("RST_SENT", "599"), ("RST_RCVD", "599")]
+             ("FREQ", "%.6f" % (hz / 1e6)), ("BAND", band), ("MODE", mode), ("RST_SENT", rst_sent or "599"),
+             ("RST_RCVD", rst_rcvd or "599")]
     for name, value in (("STX", stx), ("SRX", srx)):
         if value.isdigit():
             parts.append((name, str(int(value))))

@@ -431,8 +431,9 @@ class EncoderRouter:
         if (cell[0], cell[1]) != (old[0], old[1]):
             old_radio = self.station.radios[old[0]]
             old_rx = old_radio.rx[old[1]]
-            if old_radio.tune:
+            if old_radio.tune or old_rx.tune_on:
                 old_radio.tune = False
+                old_rx.tune_on = False
                 self._send(old_radio.key, "TUNE:%d,false;" % old[1])
                 self._log("TUNE off on %s RX%d (TX moved)" % (old_radio.name, old[1] + 1))
             if old_rx.split:
@@ -760,7 +761,7 @@ class EncoderRouter:
             cmds += ["VFO:%d,0;" % rxi, "VFO:%d,1;" % rxi,
                      "RIT_OFFSET:%d;" % rxi, "RIT_ENABLE:%d;" % rxi,
                      "RX_CHANNEL_ENABLE:%d,1;" % rxi,
-                     "DRIVE:%d;" % rxi, "TUNE:%d;" % rxi, "SPLIT_ENABLE:%d;" % rxi,
+                     "DRIVE:%d;" % rxi, "TUNE:%d;" % rxi, "TRX:%d;" % rxi, "SPLIT_ENABLE:%d;" % rxi,
                      "MODULATION:%d;" % rxi]
         for c in cmds:
             self._send(radio_key, c)
@@ -831,7 +832,13 @@ class EncoderRouter:
                     return True
             elif name == "TUNE" and len(args) >= 2 and args[0] in ("0", "1"):
                 radio.tune = args[1].lower() == "true"
+                if int(args[0]) < radio.rx_count:
+                    radio.rx[int(args[0])].tune_on = radio.tune
                 return True
+            elif name == "TRX" and len(args) >= 2 and args[0] in ("0", "1"):
+                if int(args[0]) < radio.rx_count:
+                    radio.rx[int(args[0])].trx_on = args[1].lower() == "true"
+                return False
             elif name == "MODULATION" and len(args) >= 2 and args[0] in ("0", "1"):
                 rxi = int(args[0])
                 if rxi < radio.rx_count:

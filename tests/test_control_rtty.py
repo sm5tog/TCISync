@@ -29,6 +29,9 @@ def make_app():
                if isinstance(v, type) and "_control_play_rtty" in vars(v))
     app = types.SimpleNamespace(router=Router(), bridge=types.SimpleNamespace(ptt_active=False),
                                 station=types.SimpleNamespace(radios=[types.SimpleNamespace(key="EED1", port=40001)]))
+    app._qso_cfg = {"mycall": "SM5K", "nr": ""}
+    app._control_values = lambda req, text: cls._control_values(app, req, text)
+    app._control_send = lambda *a: cls._control_send(app, *a)
     app.play = lambda req: cls._control_play_rtty(app, req)
     app.macros = lambda: cls._control_macros(app)
     return app

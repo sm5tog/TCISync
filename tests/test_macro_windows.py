@@ -77,7 +77,9 @@ def _logging_cockpit(tmp_path):
     me.qso_log = qso.QsoLog(str(tmp_path / "q.adi"), port=9, running=lambda: False)
     me._qso_cfg["nr"] = "001"
     me._set_nr = lambda nr: me._qso_cfg.update(nr=nr)
-    for name in ("_window_cell", "_qso_frequency", "_qso_save"):
+    for name in ("_window_cell", "_qso_frequency", "_qso_save", "_signal_frequency", "_serial", "_log_contact",
+                 "_control_log", "_control_log_qso", "_control_radio", "_signal_frequency_mode", "_control_send",
+                 "_control_values"):
         setattr(me, name, getattr(Cockpit, name).__get__(me))
     receiver = me.station.radios[0].rx[0]
     receiver.split = False
@@ -94,6 +96,32 @@ def test_tu_logs_and_counts_up(tmp_path):
     record = (tmp_path / "q.adi").read_text()
     assert me._tx_line(0).merge("").startswith(">> ")
     assert "<CALL:6>DL5BAW" in record and "<MODE:4>RTTY" in record and "<STX:1>1" in record
+
+
+def test_remote_save_logs_and_counts_up(tmp_path):
+    me, _calls = _logging_cockpit(tmp_path)
+    me.router.voice_keyer = SimpleNamespace(active=False)
+    me.station.tx = ("E1", 0)
+    me.station.by_key = lambda key: me.station.radios[0]
+    sent = []
+    reply = me._control_send({"call": "dl5baw", "rx": 0}, "TU [SAVE]", "E1", me.router.rtty_macros,
+                             lambda values: sent.append(values) or {"kind": "rtty", "seconds": 1.0})
+    assert reply["logged"] and reply["nr"] == "002" and len(sent) == 1
+    record = (tmp_path / "q.adi").read_text()
+    assert "<CALL:6>DL5BAW" in record and "<STX:1>1" in record
+    again = me._control_log({"call": "DL5BAW", "rx": 0}, "E1", me.router.rtty_macros)
+    assert not again["logged"] and "already logged" in again["log_status"] and again["nr"] == "002"
+
+
+def test_remote_save_without_text_sends_nothing(tmp_path):
+    me, _calls = _logging_cockpit(tmp_path)
+    me.router.voice_keyer = SimpleNamespace(active=False)
+    me.station.tx = ("E1", 0)
+    me.station.by_key = lambda key: me.station.radios[0]
+    sent = []
+    reply = me._control_send({"call": "DL5BAW", "rx": 0, "rst_sent": "579"}, "[SAVE][CLEAR]", "E1",
+                             me.router.rtty_macros, lambda values: sent.append(values))
+    assert sent == [] and reply["kind"] == "logged" and reply["logged"] and reply["clear"]
 
 
 def test_tu_alone_does_not_log_a_skimmed_call(tmp_path):
