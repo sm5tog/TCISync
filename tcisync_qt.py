@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFor
 
 import ee_theme as th
 import win_snap
+from app_icon import set_app_icon
 from station import auto_station
 from tci_link import TciLink
 from encoder_router import EncoderRouter
@@ -2494,6 +2495,7 @@ def run():
     cfg = load_settings()
     app = QApplication(sys.argv)
     apply_theme(app)
+    set_app_icon(app)
     win = Cockpit(tweak=tweak, classic=cfg.get("ui_mode") == "classic", ontop=cfg.get("ontop", True))
     win.present()
     sys.exit(app.exec())
