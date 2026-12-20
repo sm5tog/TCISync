@@ -24,6 +24,7 @@ import time
 
 import bridge_router as router
 import tci_frames as frames
+from audio_meter import AudioMeter
 from tx_timing import TxTiming
 from ws_server import WsServer
 
@@ -53,6 +54,7 @@ class TciBridge:
         self.port = port
         self.host = host
         self._log = log or (lambda _t: None)
+        self._meter = AudioMeter(self._log)   # glapp och nivå i RX-ljudet till WSJT-X (v0.48.0)
         self._server = None
         self._lock = threading.RLock()
         self._client = None
@@ -562,6 +564,7 @@ class TciBridge:
                 if t == frames.RX_AUDIO_STREAM and (radio_key, rx) == (m.ear_key, m.ear_rx):
                     self._audio_ref = time.monotonic()
                     self._watchdog_restarts = 0
+                    self._meter.feed("%s rx%s" % (radio_key, rx), msg, bool(self._radio_tx.get(radio_key)))
                     if self._switch_t is not None and self._switch_audio_ms is None:
                         self._switch_audio_ms = int((time.monotonic() - self._switch_t) * 1000)
                     conn.send_binary(frames.with_receiver(msg, int(self._crx)))
