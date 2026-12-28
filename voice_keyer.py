@@ -181,6 +181,7 @@ class VoiceKeyer:
         monitor: local playback (Sidetone.play_samples/stop_samples), started at the
         first TX_CHRONO so that it follows the transmission."""
         self._monitor = monitor
+        self.refusal = lambda _radio_key: None     # reason why the radio may not start sending, else None
         self.links = links
         self._get_target = get_target
         self._log = log or (lambda _t: None)
@@ -203,10 +204,19 @@ class VoiceKeyer:
             p["aborted"] = True
             p["done"].set()
 
+    def _refused(self, target):
+        key = (target or self._get_target())[0]
+        reason = self.refusal(key)
+        if reason:
+            self._log("Not sending: %s" % reason)
+        return bool(reason)
+
     def play(self, path, target=None):
         """target: (radio_key, rx, radio name), None = get_target() (the TX cell)."""
         if self.active:
             self.abort()
+            return
+        if self._refused(target):
             return
         threading.Thread(target=self._run, args=(path, target), daemon=True).start()
 
@@ -214,6 +224,8 @@ class VoiceKeyer:
         """Sends generated audio (RTTY) the same way as a voice file, without processing."""
         if self.active:
             self.abort()
+            return
+        if self._refused(target):
             return
         threading.Thread(target=self._run, args=(label, target, (x, rate)), daemon=True).start()
 
@@ -237,7 +249,7 @@ class VoiceKeyer:
 
     def start_live(self, target):
         """Microphone transmission, fed by feed_live(). False if something is already playing."""
-        if self.active:
+        if self.active or self._refused(target):
             return False
         empty = np.zeros(0, dtype=np.float32)
         self._live = empty

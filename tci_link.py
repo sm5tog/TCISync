@@ -38,6 +38,8 @@ def hello_with_power(hello, running):
 
 
 class TciLink:
+    gate = None     # callable(ip, port, cmd) -> (cmd still allowed, reason); set once by the app (ftc_reservation)
+
     def __init__(self, radio_key, ip, port, events, name=None):
         self.key = radio_key
         self.ip = ip
@@ -173,6 +175,13 @@ class TciLink:
         sekund) gav opålitlig TX, medan sällanskickade CW_MACROS alltid
         fungerade - just den typen av race hade annars kunnat tappa/korrumpera
         enstaka kommandon utan att synas som fel någonstans."""
+        gate = TciLink.gate
+        if gate is not None:
+            cmd, reason = gate(self.ip, self.port, cmd)
+            if reason:
+                self._emit(kind="log", text="Not sent to %s: %s" % (self.name, reason))
+            if not cmd:
+                return False
         with self._lock:
             ws = self._ws
             if ws is None:

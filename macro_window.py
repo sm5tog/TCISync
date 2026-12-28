@@ -39,7 +39,7 @@ def button_text(n, macro):
 class MacroWindow(QWidget):
     def __init__(self, parent, play, stop, get_macros, save_macros, on_close=None,
                  snap=None, on_moved=None, border_color="#555555", cw_line=None,
-                 dim_color="#888888", wf=None, wf_on=False, on_state=None, title="Macros", info=None, is_rtty=None, save_rtty=None, qso_row=None, tx_line=None):
+                 dim_color="#888888", wf=None, wf_on=False, on_state=None, title="Macros", info=None, is_rtty=None, save_rtty=None, qso_row=None, tx_line=None, on_skimmer=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
         self.setWindowTitle(title)
         self._info = info
@@ -77,6 +77,12 @@ class MacroWindow(QWidget):
         self._head.setStyleSheet("font-weight:bold")
         top.addWidget(self._head)
         top.addStretch(1)
+        if on_skimmer is not None:                  # only when "skimmer_dir" points at cwskim
+            sk = QPushButton("SK")
+            sk.setFixedWidth(34)
+            sk.setToolTip("Open the skimmer window")
+            sk.clicked.connect(lambda _=False, b=sk: on_skimmer(b))
+            top.addWidget(sk)
         self._wf_btn = QPushButton("WF")
         self._wf_btn.setCheckable(True)
         self._wf_btn.setChecked(bool(wf_on) and wf is not None)

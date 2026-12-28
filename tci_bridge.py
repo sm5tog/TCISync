@@ -60,6 +60,7 @@ class TciBridge:
         self._client = None
         self._crx = "0"                 # klientens mottagarnummer: "0" = Rig 'TCI Client RX1', "1" = 'RX2'
         self._crx_known = False         # klienten har visat vilket nummer den använder
+        self.tx_refused = lambda _radio_key: None    # reason why the radio may not start sending, else None
         self._ptt_map = None            # Mapping som gällde när PTT slogs på (None = ingen sändning)
         self._audio_on = False          # klienten har begärt ljudström
         self._audio_cells = set()       # (radio_key, rx) som just nu har audio_start
@@ -451,6 +452,12 @@ class TciBridge:
         with self._lock:
             for name, args in router.split_commands(text):
                 self._learn_client_receiver(name, args)
+                if name.upper() == "TRX" and len(args) >= 2 and args[1].lower() == "true":
+                    reason = self.tx_refused(self._map().tx_key)
+                    if reason:                  # reserved by FTC: the radio is not keyed and the client is told
+                        self._answer_client("trx:%s,false;" % args[0])
+                        self._log("WSJT bridge: not transmitting, %s" % reason)
+                        continue
                 self._track_state(name, args)
                 m = self._map()
                 if name.upper() == "RX_ENABLE" and len(args) >= 2:

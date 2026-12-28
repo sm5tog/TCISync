@@ -66,6 +66,29 @@ def clamp(v, lo, hi):
     return lo if v < lo else hi if v > hi else v
 
 
+def _refused(router, radio):
+    """Why the radio may not start sending (and a log line), else None."""
+    refusal = getattr(router, "refusal", None)
+    reason = refusal(radio.key) if refusal else None
+    if reason:
+        router._log("Not sending on %s: %s" % (radio.name, reason))
+    return reason
+
+
+class _GatedTone:
+    """The keyers' sidetone: silent when the TX radio may not start sending, so it never sounds like keying."""
+
+    def __init__(self, tone, refused):
+        self._tone, self._refused = tone, refused
+
+    def on(self):
+        if not self._refused():
+            self._tone.on()
+
+    def off(self):
+        self._tone.off()
+
+
 class EncoderRouter:
     qso_values = {"mycall": "SM5K"}      # macro placeholders outside the macro windows (no other call)
 
@@ -109,12 +132,15 @@ class EncoderRouter:
             output_name=output_name,
             log=self._log)
         self._trx_lock = threading.Lock()
+        self.refusal = lambda _radio_key: None      # set_refusal()
+        self._trx_refused = False
+        self.keyer_tone = _GatedTone(self.sidetone, lambda: self.refusal(self.station.tx_radio().key))
         self._trx_owners = set()   # keyers som just nu vill sända, se _trx_owner
         self.macro_keyer = MacroKeyer(
             get_wpm=lambda: self.station.tx_radio().wpm,
             send_keyer=self._send_keyer,
             send_trx=self._trx_owner("macro"),
-            sidetone=self.sidetone,
+            sidetone=self.keyer_tone,
             log=self._log,
             dot_pct=cw.get("dot_pct"),
             dash_pct=cw.get("dash_pct"),
@@ -131,7 +157,7 @@ class EncoderRouter:
             self.keyer = StraightKeyer(
                 send_keyer=self._send_keyer,
                 send_trx=self._trx_owner("paddle"),
-                sidetone=self.sidetone,
+                sidetone=self.keyer_tone,
                 log=self._log,
                 debounce_ms=cw.get("debounce_ms"),
                 break_in_ms=cw.get("break_in_ms"))
@@ -140,7 +166,7 @@ class EncoderRouter:
                 get_wpm=lambda: self.station.tx_radio().wpm,
                 send_keyer=self._send_keyer,
                 send_trx=self._trx_owner("paddle"),
-                sidetone=self.sidetone,
+                sidetone=self.keyer_tone,
                 log=self._log,
                 dot_pct=cw.get("dot_pct"),
                 dash_pct=cw.get("dash_pct"),
@@ -148,6 +174,10 @@ class EncoderRouter:
                 debounce_ms=cw.get("debounce_ms"),
                 break_in_ms=cw.get("break_in_ms"),
                 ptt_cw_delay_ms=cw.get("ptt_cw_delay_ms"))
+
+    def set_refusal(self, refusal):
+        """refusal(radio_key) -> why that radio may not start sending, else None (FTC reservation)."""
+        self.refusal = self.voice_keyer.refusal = refusal
 
     def stop(self):
         self.voice_keyer.stop()
@@ -171,7 +201,7 @@ class EncoderRouter:
             self.keyer = StraightKeyer(
                 send_keyer=self._send_keyer,
                 send_trx=self._trx_owner("paddle"),
-                sidetone=self.sidetone,
+                sidetone=self.keyer_tone,
                 log=self._log,
                 debounce_ms=debounce_ms,
                 break_in_ms=break_in_ms)
@@ -180,7 +210,7 @@ class EncoderRouter:
                 get_wpm=lambda: self.station.tx_radio().wpm,
                 send_keyer=self._send_keyer,
                 send_trx=self._trx_owner("paddle"),
-                sidetone=self.sidetone,
+                sidetone=self.keyer_tone,
                 log=self._log,
                 dot_pct=cw_vals.get("dot_pct"),
                 dash_pct=cw_vals.get("dash_pct"),
@@ -284,7 +314,14 @@ class EncoderRouter:
         makro/TRX-anrop har)."""
         radio = self.station.tx_radio()
         rxi = self.station.tx[1]
+        if state:
+            self._trx_refused = bool(_refused(self, radio))
+            if self._trx_refused:
+                return
         self._send(radio.key, "TRX:%d,%s;" % (rxi, "true" if state else "false"))
+        if not state and getattr(self, "_trx_refused", False):
+            self._trx_refused = False
+            return              # MON_VOLUME was never changed
         # Radions egen TX-medhörning (MON_VOLUME) tystas under manuell manipulator-
         # nyckling - annars hörs både radions nätverksfördröjda medhörning och vår
         # lokala sidoton samtidigt, förvirrande. MON_ENABLE visade sig INTE tysta
@@ -307,6 +344,8 @@ class EncoderRouter:
         for att vara hardwired mot en enda radio."""
         radio = self.station.tx_radio()
         rxi = self.station.tx[1]
+        if on and _refused(self, radio):
+            return False
         self._send(radio.key, "TRX:%d,%s;" % (rxi, "true" if on else "false"))
         self._log("PTT %s (%s RX%d)" % ("ON" if on else "off", radio.name, rxi + 1))
         return False
@@ -635,6 +674,9 @@ class EncoderRouter:
         rxi = self.station.tx[1] if rx is None else rx
         if not 0 <= rxi < radio.rx_count:
             return {"kind": "none", "seconds": 0.0, "text": "no RX%d on %s" % (rxi + 1, radio.name)}
+        reason = _refused(self, radio)
+        if reason:
+            return {"kind": "none", "seconds": 0.0, "text": reason}
         is_tx_cell = radio is tx_radio and rxi == self.station.tx[1]
         mode = (radio.rx[rxi].mode or "").upper()
         if mode in VOICE_MODES:
@@ -691,6 +733,9 @@ class EncoderRouter:
         rxi = self.station.tx[1] if rx is None else rx
         if radio is None or not 0 <= rxi < radio.rx_count:
             return no("no such receiver")
+        reason = _refused(self, radio)
+        if reason:
+            return no(reason)
         receiver = radio.rx[rxi]
         mode = (receiver.mode or "").upper()
         if mode not in ("DIGL", "DIGU"):
@@ -736,6 +781,8 @@ class EncoderRouter:
     def _toggle_tune(self):
         radio = self.station.tx_radio()
         rxi = self.station.tx[1]
+        if not radio.tune and _refused(self, radio):
+            return True
         radio.tune = not radio.tune
         self._send(radio.key, "TUNE:%d,%s;" % (rxi, "true" if radio.tune else "false"))
         self._log("TUNE %s%s" % ("ON" if radio.tune else "off",

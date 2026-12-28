@@ -38,6 +38,7 @@ import win_snap
 from app_icon import set_app_icon
 from station import auto_station
 from tci_link import TciLink
+import ftc_reservation
 from encoder_router import EncoderRouter
 from audio import AudioSwitch
 from sync import Sync
@@ -333,6 +334,7 @@ class Cockpit(QWidget):
                                 port=int(bridge_cfg.get("port", BRIDGE_DEFAULT_PORT)),
                                 echo_guard=self.sync.ignore_echo)
         self.bridge.tx_audio_blocked = lambda: self.router.voice_keyer.active
+        self._start_ftc_guard(cfg)
         self.router.audio_in_use = lambda k, r: self.bridge.running and self.bridge.audio_cell_in_use(k, r)
         # Makrofönstrets CW-textrad (cw_text.py); ljudet stoppas inte för en cell som bron använder.
         self.cw_text = CwTextReader(self.links, audio_in_use=self.router.audio_in_use, log=self._log)
@@ -432,6 +434,23 @@ class Cockpit(QWidget):
 
     def _log(self, text):
         print(text, flush=True)
+
+    def _start_ftc_guard(self, cfg):
+        """FTC's reservation of a radio (ftc_reservation.py). Off unless "tx_guard": true stands in the settings."""
+        self.ftc_guard = None
+        TciLink.gate = None
+        if cfg.get("tx_guard") is not True:
+            return
+        self.ftc_guard = guard = ftc_reservation.Reservations(int(cfg.get("tx_guard_port", ftc_reservation.PORT)),
+                                                              log=self._bridge_log).start()
+
+        def refusal(radio_key):
+            radio = self.station.by_key(radio_key)
+            return None if radio is None else guard.blocked(radio.ip, radio.port)
+
+        TciLink.gate = guard.allowed
+        self.router.set_refusal(refusal)
+        self.bridge.tx_refused = refusal
 
     def _audible_key(self):
         return tuple(sorted(self.station.audible_cells()))
@@ -827,6 +846,14 @@ class Cockpit(QWidget):
         lay.addWidget(self.ontop_btn)
         self._paint_ontop_btn()
         return bar
+
+    def _skimmer_opener(self):
+        """Callback for the SK button of the macro windows (opens the CW skimmer window), or None without cwskim."""
+        folder = load_settings().get("skimmer_dir", "")
+        if not skimmer_windows.available(folder):
+            return None
+        _text, title, args = skimmer_windows.WINDOWS[0]
+        return lambda button: self._on_skimmer(button, folder, title, args)
 
     def _on_skimmer(self, button, folder, title, args):
         try:
@@ -1236,7 +1263,8 @@ class Cockpit(QWidget):
         if action == "start":
             if self.bridge.ptt_active or keyer.active:
                 return {"ok": False, "error": "already transmitting"}
-            keyer.start_live(self.router._voice_target())
+            if not keyer.start_live(self.router._voice_target()):
+                return {"ok": False, "error": "not allowed to transmit now"}
             return {"ok": True}
         if action == "audio":
             try:
@@ -1623,6 +1651,7 @@ class Cockpit(QWidget):
                           wf=lambda width: self._macro_wf(rx, width), dim_color=th.color("text_secondary"),
                           wf_on=state.get("wf", False), on_state=lambda: self._save_macro_win_state(rx, True),
                           title=self._macro_title(rx), info=lambda: self._macro_info(rx),
+                          on_skimmer=self._skimmer_opener(),
                           qso_row=QsoRow(self._qso(rx), lambda: self._qso_cfg["nr"], self._set_nr,
                                          lambda: self._qso_note(rx)))
         self._macro_wins[rx] = win
