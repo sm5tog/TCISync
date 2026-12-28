@@ -6,7 +6,7 @@ import tcisync_qt
 from tcisync_qt import Cockpit
 
 
-def _cockpit(ptt=False, rx1_mode="USB"):
+def _cockpit(rx1_mode="USB"):
     calls, log = [], []
     radio = SimpleNamespace(key="E1", name="Local", place="local",
                             rx=[SimpleNamespace(mode=rx1_mode, freq={0: 14090742}), SimpleNamespace(mode="CW", freq={0: 14022000})])
@@ -18,7 +18,7 @@ def _cockpit(ptt=False, rx1_mode="USB"):
     me = SimpleNamespace(station=SimpleNamespace(radios=[radio], tx=(0, 0, 0), tx_radio=lambda: radio),
                          router=SimpleNamespace(play_slot=play_slot, voice_keyer=SimpleNamespace(active=False), macros=["cw"], rtty_macros=["rtty"],
                                                 play_rtty=lambda n, radio_key=None, rx=None, values=None:
-                                                    calls.append(("rtty", n, radio_key, rx)) or {"kind": "rtty"}), bridge=SimpleNamespace(ptt_active=ptt), _log=log.append,
+                                                    calls.append(("rtty", n, radio_key, rx)) or {"kind": "rtty"}), _log=log.append,
                          _qsos={}, _tx_lines={}, _qso_cfg={"mycall": "SM5K", "grid": "", "nr": ""},
                          qso_log=SimpleNamespace(status=""))
     for name in ("_local_radio", "_local_receiver", "_macro_title", "_macro_info", "_macro_play", "_macro_rtty",
@@ -34,11 +34,6 @@ def test_key_goes_to_the_windows_receiver():
     me._macro_play(3, None)
     assert calls == [(1, "E1", 0), (2, "E1", 1), (3, None, None)]
 
-
-def test_no_rx_macro_while_wsjt_transmits():
-    me, calls, log = _cockpit(ptt=True)
-    me._macro_play(1, 1)
-    assert calls == [] and "not during" in log[0]
 
 
 def test_header():

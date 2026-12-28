@@ -53,3 +53,15 @@ def peak_level(data):
         return float(np.max(np.abs(np.frombuffer(data, dtype="<f4", count=n, offset=HEADER_SIZE))))
     except Exception:
         return None
+
+
+def split_commands(text):
+    """'a:1,2;b:3;' -> [('a', ['1','2']), ('b', ['3'])]. The name keeps its case."""
+    out = []
+    for raw in text.split(";"):
+        raw = raw.strip()
+        if not raw:
+            continue
+        name, _, rest = raw.partition(":")
+        out.append((name.strip(), [a.strip() for a in rest.split(",")] if rest else []))
+    return out

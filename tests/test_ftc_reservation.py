@@ -14,16 +14,12 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import websocket
-
-import bridge_router as br
 import encoder_router
 import ftc_reservation
 from station import default_station
 from sync import Sync
-from tci_bridge import TciBridge
 from tci_link import TciLink
-from test_tci_bridge import FakeRadio, wait_for
+from fake_radio import FakeRadio, wait_for
 
 GUARD = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ft8skim",
                      "ftc_guard.py")
@@ -271,28 +267,6 @@ class ReservationTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.guard.connected, 10))
         self.assertIsNone(self.refusal("local"))
         self.reserve("ramnas")
-
-    def test_wsjtx_over_the_bridge_is_not_keyed_and_is_told(self):
-        bridge = TciBridge(self.links, lambda: br.Mapping("local", 0, "local", 0), port=0)
-        bridge.watchdog_s = 60
-        bridge.tx_refused = self.refusal
-        bridge.start()
-        client = websocket.create_connection("ws://127.0.0.1:%d" % bridge._server._srv.getsockname()[1], timeout=3)
-        try:
-            while "ready;" not in client.recv():
-                pass
-            self.reserve("ramnas")
-            client.send("trx:0,true,tci;")
-            got = []
-            self.assertTrue(wait_for(lambda: got.append(client.recv()) or "trx:0,false;" in got))
-            time.sleep(0.5)
-            self.assertNotIn("trx:0,true", "".join(self.fakes["ramnas"].texts).lower())
-            self.assertFalse(bridge.ptt_active)
-            client.send("trx:0,false;")
-            self.assertTrue(wait_for(lambda: "trx:0,false" in "".join(self.fakes["ramnas"].texts).lower()))
-        finally:
-            client.close()
-            bridge.stop()
 
     def test_a_pause_in_manual_cw_does_not_protect_the_qso(self):
         """Documented limit: a quiet radio is no proof that a manual QSO has ended."""

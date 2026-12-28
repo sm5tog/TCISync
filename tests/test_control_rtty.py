@@ -27,7 +27,7 @@ class Router:
 def make_app():
     cls = next(v for v in vars(tcisync_qt).values()
                if isinstance(v, type) and "_control_play_rtty" in vars(v))
-    app = types.SimpleNamespace(router=Router(), bridge=types.SimpleNamespace(ptt_active=False),
+    app = types.SimpleNamespace(router=Router(),
                                 station=types.SimpleNamespace(radios=[types.SimpleNamespace(key="EED1", port=40001)]))
     app._qso_cfg = {"mycall": "SM5K", "nr": ""}
     app._control_values = lambda req, text: cls._control_values(app, req, text)
@@ -49,12 +49,6 @@ class ControlRttyTest(unittest.TestCase):
         app.router.result = {"kind": "none", "seconds": 0.0, "text": "RTTY needs DIGL or DIGU, not CW"}
         r = app.play({"slot": 1, "port": 40001, "rx": 0})
         self.assertEqual(r, {"ok": False, "error": "RTTY needs DIGL or DIGU, not CW"})
-
-    def test_not_during_wsjt_transmission(self):
-        app = make_app()
-        app.bridge.ptt_active = True
-        self.assertFalse(app.play({"slot": 1})["ok"])
-        self.assertEqual(app.router.calls, [])
 
     def test_bad_arguments(self):
         app = make_app()

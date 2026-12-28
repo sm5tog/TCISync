@@ -13,12 +13,7 @@ import sys
 import os
 import json
 
-VERSION = "0.50.0"
-# WSJT-bron: två platser. "ramnas" = lokala radions RX2, "blecket" = fjärrradions RX1. Varje plats är
-# RX (grön), TX (röd), RX+TX (orange) eller av (grå); ett klick stegar platsen RX > TX > RX+TX.
-BRIDGE_PLACES = ("ramnas", "blecket")
-BRIDGE_TX_LIVE = "#ff5a5a"      # TX-knappen under pågående sändning (ljusare än vanlig TX-röd)
-BRIDGE_ROLE_TEXT = {"rx": "RX", "tx": "TX", "both": "RX+TX", "off": "-"}
+VERSION = "0.51.0"
 HID_RETRY_S = 2.0      # E-Coder reopen interval after a lost connection
 HID_SILENCE_S = 3.0    # no HID report for this long = dead handle
 

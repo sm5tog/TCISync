@@ -8,7 +8,6 @@ from station import default_station
 class Idle:
     active = False
     busy = False
-    ptt_active = False
 
 
 class Router:
@@ -44,11 +43,10 @@ class TxCellTests(unittest.TestCase):
     def setUp(self):
         self.station = default_station()              # Local port 50001 (2 RX), Remote port 40001 (1 RX)
         self.router = Router(self.station)
-        self.bridge = Idle()
         self.up = True
 
     def move(self, which, port=50001, rx=1, vfo="a"):
-        return tx_cells.move(self.station, self.router, self.bridge, lambda _r: self.up, which,
+        return tx_cells.move(self.station, self.router, lambda _r: self.up, which,
                              {"port": port, "rx": rx, "vfo": vfo})
 
     def test_status_names_the_cells_by_port(self):
@@ -78,10 +76,7 @@ class TxCellTests(unittest.TestCase):
         self.router.tci("remote", "TUNE", "0", "true")
         self.assertIn("TUNE is on", self.move("tx")["error"])
 
-    def test_bridge_ptt_and_keyers_block_the_move(self):
-        self.bridge.ptt_active = True
-        self.assertFalse(self.move("tx")["ok"])
-        self.bridge.ptt_active = False
+    def test_keyers_block_the_move(self):
         self.router._trx_owners.add("paddle")
         self.assertFalse(self.move("tx")["ok"])
         self.router._trx_owners.clear()

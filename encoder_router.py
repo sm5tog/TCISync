@@ -151,7 +151,7 @@ class EncoderRouter:
             links, self._voice_target, log=self._log,
             audio_in_use=lambda k, r: self.audio_in_use(k, r),
             monitor=self.sidetone)
-        self.audio_in_use = lambda _k, _r: False   # sätts av Cockpit (WSJT-brons ljudceller)
+        self.audio_in_use = lambda _k, _r: False   # ingen annan del av programmet använder RX-ljudet
         self.key_type = cw.get("key_type", "paddle")
         if self.key_type == "straight":
             self.keyer = StraightKeyer(

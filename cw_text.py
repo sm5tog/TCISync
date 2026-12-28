@@ -5,7 +5,7 @@
 CwTextReader.set_target((radio_key, rx)) startar ljudströmmen (AUDIO_START) för den
 mottagaren på TCISyncs befintliga radiolänk, set_target(None) stoppar den. Ramarna
 läggs i en kö från länkens lästråd (som aldrig blockeras) och avkodas i en egen tråd.
-AUDIO_SAMPLERATE ändras aldrig (anslutningen delas med WSJT-bron); takt och format läses
+AUDIO_SAMPLERATE ändras aldrig (anslutningen delas); takt och format läses
 ur varje rams header.
 
 Egen sändning är ett driftläge (global regel 61): medan radion rapporterar trx/tune
@@ -22,7 +22,7 @@ import time
 import numpy as np
 
 import tci_frames as frames
-from bridge_router import split_commands
+from tci_frames import split_commands
 from cw_decoder import CwDecoder
 
 AUDIO_WATCHDOG_S = 3.0

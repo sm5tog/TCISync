@@ -16,7 +16,7 @@ import websocket
 
 from tci_proxy import Rx1Filter, TciProxy, strip_header
 from ws_server import WsServer
-from test_tci_bridge import wait_for
+from fake_radio import wait_for
 
 
 class Radio:

@@ -41,8 +41,8 @@ class Sync:
         self.sync_filter = False            # RX_FILTER_BAND
 
     def ignore_echo(self, radio_key, name, args):
-        """Någon annan del av programmet (WSJT-bron) skickade just detta kommando till radion.
-        Radions eko av det ska inte reläas av synken (annars kan bronas frekvens ändra den andra
+        """Någon annan del av programmet (Freq-knapparna) skickade just detta kommando till radion.
+        Radions eko av det ska inte reläas av synken (annars kan den kopierade frekvensen ändra den andra
         radions RX1). Samma eko-spärr som synkens egna relän."""
         self._guard[(radio_key, name, tuple(args))] = time.time()
 

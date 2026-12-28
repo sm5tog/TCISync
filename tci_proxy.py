@@ -6,7 +6,7 @@ Ett enda ansvar: hålla klientens TCI-anslutning öppen även när radion (Exper
 så att klienten inte behöver starta om sin CAT. Varje klient får en egen TciLink mot radion,
 så radion ser samma antal klienter som om de anslutit direkt och frågor (t.ex. `vfo:0,0;`)
 besvaras bara till den klient som frågade. Allt skickas vidare oförändrat i båda riktningarna,
-ingen mappning av mottagare och ingen PTT-spärr (det är WSJT-bron, tci_bridge.py).
+ingen mappning av mottagare och ingen PTT-spärr.
 
 Radion borta: klientens anslutning står kvar, kommandon från klienten kastas (räknas och loggas).
 Radion tillbaka: TciLink återansluter (var 2:a s) och klienten får radions nya startmeddelanden

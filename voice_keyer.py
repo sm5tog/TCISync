@@ -13,7 +13,7 @@ TRX:rx,false releases the transmitter.
 
 AUDIO_START is sent for the receiver before TRX (the radio sent no TX_CHRONO
 when AUDIO_START came after TRX, 2026-12-03), and AUDIO_STOP afterwards. Both are
-skipped if another part of the program (the WSJT bridge) already streams audio
+skipped if another part of the program (for example the CW text reader) already streams audio
 from that receiver.
 """
 

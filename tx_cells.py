@@ -21,10 +21,8 @@ def status(station, connected):
             "tx_cell": describe(station, station.tx, connected)}
 
 
-def busy_reason(station, router, bridge):
+def busy_reason(station, router):
     """Why TX cannot be moved now, or "". A TUNE on the receiver TX sits on does not count: the move turns it off."""
-    if bridge.ptt_active:
-        return "WSJT-X is transmitting"
     if router.voice_keyer.active or router.macro_keyer.busy or router._trx_owners:
         return "a macro or the paddle is transmitting"
     for index, radio in enumerate(station.radios):
@@ -37,7 +35,7 @@ def busy_reason(station, router, bridge):
     return ""
 
 
-def move(station, router, bridge, connected, which, req):
+def move(station, router, connected, which, req):
     """which is "ear" or "tx"; req carries port, rx and vfo. Returns the reply for the control interface."""
     port, rx, vfo = req.get("port"), req.get("rx"), req.get("vfo", "a")
     if not isinstance(rx, int) or isinstance(rx, bool) or vfo not in VFOS:
@@ -53,7 +51,7 @@ def move(station, router, bridge, connected, which, req):
         if not connected(radio):
             return {"ok": False, "error": "%s is not connected" % radio.name}
         if cell != station.tx:
-            reason = busy_reason(station, router, bridge)
+            reason = busy_reason(station, router)
             if reason:
                 return {"ok": False, "error": "TX not moved: " + reason}
         ok = router.set_tx(cell)

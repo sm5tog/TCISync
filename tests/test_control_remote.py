@@ -24,7 +24,7 @@ class ControlRemoteTest(unittest.TestCase):
             router=types.SimpleNamespace(voice_keyer=types.SimpleNamespace(active=False)),
             station=types.SimpleNamespace(sync_mode=False),
             sync=types.SimpleNamespace(sync_vfo=True, sync_mod=True, sync_vfob=False, sync_rit=False, sync_filter=False),
-            bridge=types.SimpleNamespace(ptt_active=False), _bridge_cells=lambda: {"ramnas": ("a", 1)})
+            _copy=lambda _s, _d: (False, "not during transmission"))
         for name in ("_control_values", "_control_sync", "_control_set_sync", "_control_copy_freq"):
             setattr(self.win, name, types.MethodType(vars(cls)[name], self.win))
         self.win._on_sync_toggle = lambda: setattr(self.win.station, "sync_mode", not self.win.station.sync_mode)
@@ -47,8 +47,6 @@ class ControlRemoteTest(unittest.TestCase):
         self.assertFalse(self.win._control_set_sync({"key": "tx", "value": True})["ok"])
 
     def test_copy_freq_refusals(self):
-        self.assertFalse(self.win._control_copy_freq({"from": "ramnas", "to": "blecket"})["ok"])
-        self.win.bridge.ptt_active = True
         self.assertIn("transmission", self.win._control_copy_freq({"from": "ramnas", "to": "blecket"})["error"])
 
 

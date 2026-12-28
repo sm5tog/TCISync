@@ -42,8 +42,7 @@ import ftc_reservation
 from encoder_router import EncoderRouter
 from audio import AudioSwitch
 from sync import Sync
-from tci_bridge import TciBridge, DEFAULT_PORT as BRIDGE_DEFAULT_PORT
-from bridge_router import Mapping, companion_rx, local_cell_rx
+import freq_copy
 from bridge_control import ControlServer, DEFAULT_PORT as CONTROL_DEFAULT_PORT
 import tx_cells
 from hotkeys import MacroHotkeys
@@ -61,7 +60,7 @@ from tci_proxy import TciProxy, DEFAULT_PORT as PROXY_DEFAULT_PORT
 from ecoder_hid import EcoderHid
 from ecoder_decode import Decoder, load_mapping
 from ecoder_leds import LedController
-from tcisync import (VERSION, BRIDGE_PLACES, BRIDGE_TX_LIVE, BRIDGE_ROLE_TEXT, HID_RETRY_S,
+from tcisync import (VERSION, HID_RETRY_S,
                      HID_SILENCE_S, _BASE_DIR, DONATE_URL, HELP_URL, UPDATE_REPO,
                      UPDATE_CHECK_URL, UPDATE_CHECK_MS, UPDATER_NAME, load_settings,
                      save_settings, DEFAULT_CW_SETTINGS, FREQ_SCALE, HEAD_SCALE, STATUS_SCALE,
@@ -319,6 +318,8 @@ class Cockpit(QWidget):
         self.sync = Sync(self.station, self.links, log=self._log)
         self._last_audible = self._audible_key()
 
+        control_cfg = load_settings().get("wsjt_bridge", {})     # control interface and Freq buttons
+        self._ramnas_rx = control_cfg.get("ramnas_rx", 1)
         self._build_ui()
 
         for r in self.station.radios:
@@ -326,18 +327,9 @@ class Cockpit(QWidget):
             self.links[r.key] = link
             link.start()
 
-        bridge_cfg = load_settings().get("wsjt_bridge", {})
-        self._bridge_rx = bridge_cfg.get("rx", "ramnas")      # "ramnas" (lokala radions RX2) | "blecket" (fjärrradions RX1)
-        self._bridge_tx = bridge_cfg.get("tx", "ramnas")
-        self._bridge_ramnas_rx = bridge_cfg.get("ramnas_rx", 1)   # local radio receiver for the bridge: 1 = RX2 (default), 0 = RX1
-        self.bridge = TciBridge(self.links, self._bridge_mapping, log=self._bridge_log,
-                                port=int(bridge_cfg.get("port", BRIDGE_DEFAULT_PORT)),
-                                echo_guard=self.sync.ignore_echo)
-        self.bridge.tx_audio_blocked = lambda: self.router.voice_keyer.active
         self._start_ftc_guard(cfg)
-        self.router.audio_in_use = lambda k, r: self.bridge.running and self.bridge.audio_cell_in_use(k, r)
-        # Makrofönstrets CW-textrad (cw_text.py); ljudet stoppas inte för en cell som bron använder.
-        self.cw_text = CwTextReader(self.links, audio_in_use=self.router.audio_in_use, log=self._log)
+        # Makrofönstrets CW-textrad (cw_text.py).
+        self.cw_text = CwTextReader(self.links, log=self._log)
         self.cwskim_text = CwskimTextReader()      # makrofönstrets CW-rad kommer från cwskims VFO-ruta (2026-12-12)
         self.rtty_text = macro_text.RttyTextReader()   # RTTY-text till RX-rutorna från cwskims RTTY-fönster
         self._wf_widths = {}
@@ -348,13 +340,9 @@ class Cockpit(QWidget):
                                   port=int(q.get("port", 2236)))
         self._qsos = {}             # per macro window: qso.Qso
         self._tx_lines = {}         # per macro window: qso.TxLog
-        self._bridge_shown = False
-        self._bridge_btn_cache = {}
-        if bridge_cfg.get("enabled"):
-            self._bridge_start()
-        self.control = ControlServer(self._control_request, log=self._bridge_log,
-                                     port=int(bridge_cfg.get("control_port", CONTROL_DEFAULT_PORT)))
-        if bridge_cfg.get("control"):
+        self.control = ControlServer(self._control_request, log=self._event_log,
+                                     port=int(control_cfg.get("control_port", CONTROL_DEFAULT_PORT)))
+        if control_cfg.get("control"):
             self._control_start()
 
         self.hotkeys = MacroHotkeys(self._on_macro_key, log=self._log)
@@ -371,9 +359,9 @@ class Cockpit(QWidget):
         self._pump_timer = QTimer(self)
         self._pump_timer.timeout.connect(self._pump)
         self._pump_timer.start(20)
-        self._bridge_timer = QTimer(self)
-        self._bridge_timer.timeout.connect(self._bridge_ui_tick)
-        self._bridge_timer.start(250)
+        self._copy_timer = QTimer(self)
+        self._copy_timer.timeout.connect(self._copy_ui_tick)
+        self._copy_timer.start(250)
         self._update_timer = QTimer(self)
         self._update_timer.timeout.connect(self._update_check_tick)
         self._update_timer.start(UPDATE_CHECK_MS)
@@ -442,7 +430,7 @@ class Cockpit(QWidget):
         if cfg.get("tx_guard") is not True:
             return
         self.ftc_guard = guard = ftc_reservation.Reservations(int(cfg.get("tx_guard_port", ftc_reservation.PORT)),
-                                                              log=self._bridge_log).start()
+                                                              log=self._event_log).start()
 
         def refusal(radio_key):
             radio = self.station.by_key(radio_key)
@@ -450,7 +438,6 @@ class Cockpit(QWidget):
 
         TciLink.gate = guard.allowed
         self.router.set_refusal(refusal)
-        self.bridge.tx_refused = refusal
 
     def _audible_key(self):
         return tuple(sorted(self.station.audible_cells()))
@@ -789,42 +776,26 @@ class Cockpit(QWidget):
         self.update_btn.hide()
         lay.addWidget(self.update_btn)
 
-        # WSJT-bron: en knapp per plats (grön RX, röd TX, orange RX+TX, grå av) och två knappar som
-        # kopierar en plats frekvens till den andra. Visas när bron är påslagen. Pricken i
-        # etiketten: grå utan klient, blå när WSJT-X är ansluten.
-        self.bridge_frame = QWidget()
-        bl = QHBoxLayout(self.bridge_frame)
+        # Freq: kopierar en plats frekvens och mode till den andra. Visas när båda platserna finns.
+        self.copy_frame = QWidget()
+        bl = QHBoxLayout(self.copy_frame)
         bl.setContentsMargins(0, 0, 0, 0)
         bl.setSpacing(4)
-        self.bridge_label = QLabel("WSJT ●")
-        self.bridge_label.setStyleSheet("color:%s" % th.color("text_secondary"))
-        self._font(self.bridge_label, "label", "status", False)
-        bl.addWidget(self.bridge_label)
-        self.bridge_place_btns = {}
-        for place in BRIDGE_PLACES:
-            b = QPushButton("")
-            b.setFixedSize(64, M["btn_height"])
-            b.setStyleSheet(_btn_qss(th.color("btn_idle_bg"), fg=th.color("btn_text_on_accent")))
-            self._font(b, "small", "status", True)
-            b.clicked.connect(lambda _=False, p=place: self._on_bridge_place(p))
-            bl.addWidget(b)
-            self.bridge_place_btns[place] = b
         fl = QLabel("Freq")
         fl.setStyleSheet("color:%s" % th.color("text_secondary"))
         self._font(fl, "label", "status", False)
-        bl.addSpacing(4)
         bl.addWidget(fl)
-        self.bridge_copy_btns = {}
+        self.copy_btns = {}
         for src, dst in (("ramnas", "blecket"), ("blecket", "ramnas")):
             b = QPushButton("")
             b.setFixedSize(64, M["btn_height"])
             b.setStyleSheet(_btn_qss(th.color("btn_idle_bg"), th.color("btn_hover_bg")))
             self._font(b, "small", "status", True)
-            b.clicked.connect(lambda _=False, s=src, d=dst: self._on_bridge_copy(s, d))
+            b.clicked.connect(lambda _=False, s=src, d=dst: self._on_copy(s, d))
             bl.addWidget(b)
-            self.bridge_copy_btns[(src, dst)] = b
-        self.bridge_frame.hide()
-        lay.addWidget(self.bridge_frame)
+            self.copy_btns[(src, dst)] = b
+        self.copy_frame.setVisible(len(self._place_cells()) == 2)
+        lay.addWidget(self.copy_frame)
 
         # cwskims CW- och RTTY-fönster. Visas bara när "skimmer_dir" pekar på cwskim.
         folder = load_settings().get("skimmer_dir", "")
@@ -870,85 +841,36 @@ class Cockpit(QWidget):
         else:
             QTimer.singleShot(500, lambda: self._await_skimmer(button, title, deadline))
 
-    # ----- WSJT-bro -------------------------------------------------------------
-    def _bridge_cells(self):
-        """{'ramnas': (radio_key, rx_idx), 'blecket': (radio_key, rx_idx)} efter roll, inte namn:
-        Ramnäs = lokala radions RX2 (RX1 när "ramnas_rx" är 0 under wsjt_bridge, sedan 0.31.1), Blecket = fjärrradions RX1.
-        Saknas en radio (eller den valda lokala mottagaren) saknas dess post."""
-        cells = {}
-        for r in self.station.radios:
-            rx = local_cell_rx(self._bridge_ramnas_rx, r.rx_count) if r.place == "local" else None
-            if rx is not None:
-                cells["ramnas"] = (r.key, rx)
-            elif r.place == "remote":
-                cells["blecket"] = (r.key, 0)
-        return cells
+    # ----- platser och Freq (freq_copy.py) --------------------------------------
+    def _place_cells(self):
+        return freq_copy.place_cells(self.station, self._ramnas_rx)
 
-    def _bridge_mapping(self):
-        c = self._bridge_cells()
-        rx, tx = c[self._bridge_rx], c[self._bridge_tx]
-        return Mapping(rx[0], rx[1], tx[0], tx[1])
-
-    def _bridge_station_name(self, cell_id):
-        key = self._bridge_cells().get(cell_id, (None,))[0]
+    def _station_name(self, place):
+        key = self._place_cells().get(place, (None,))[0]
         radio = self.station.by_key(key) if key else None
-        return radio.name if radio else cell_id
+        return radio.name if radio else place
 
-    def _on_bridge_mode(self, rx_id, tx_id):
-        if self.bridge.ptt_active:
-            self._bridge_log("WSJT bridge: mode change ignored during transmission")
-            return
-        cells = self._bridge_cells()
-        if rx_id not in cells or tx_id not in cells:
-            return
-        self._bridge_rx, self._bridge_tx = rx_id, tx_id
-        d = load_settings()
-        cfg = d.get("wsjt_bridge", {})
-        cfg.update({"rx": rx_id, "tx": tx_id})
-        d["wsjt_bridge"] = cfg
-        save_settings(d)
-        self._bridge_log("WSJT bridge: RX %s, TX %s" % (rx_id, tx_id))
-        self.bridge.on_mapping_changed()
-        self._bridge_ui_tick()
+    def _copy(self, src, dst):
+        cells = self._place_cells()
+        if src == dst or src not in cells or dst not in cells:
+            return False, "unknown place"
+        ok, text = freq_copy.copy_frequency(self.station, self.links, cells[src], cells[dst], self.sync.ignore_echo)
+        self._event_log("Copy frequency %s > %s: %s%s" % (
+            self._station_name(src), self._station_name(dst), "" if ok else "refused, ", text))
+        return ok, text
 
-    def _bridge_role(self, place):
-        rx, tx = self._bridge_rx == place, self._bridge_tx == place
-        return "both" if rx and tx else "rx" if rx else "tx" if tx else "off"
+    def _on_copy(self, src, dst):
+        self._copy(src, dst)
 
-    def _on_bridge_place(self, place):
-        """Ett klick stegar platsen RX > TX > RX+TX; den andra platsen blir den som blir över."""
-        other = BRIDGE_PLACES[1] if place == BRIDGE_PLACES[0] else BRIDGE_PLACES[0]
-        rx, tx = {"rx": (other, place), "tx": (place, place),
-                  "both": (place, other), "off": (place, place)}[self._bridge_role(place)]
-        self._on_bridge_mode(rx, tx)
+    def _copy_ui_tick(self):
+        """Knapparnas text följer radionamnen."""
+        for (src, dst), b in self.copy_btns.items():
+            text = "%s>%s" % (self._station_name(src)[:3], self._station_name(dst)[:3])
+            if b.text() != text:
+                b.setText(text)
 
-    def _on_bridge_copy(self, src_id, dst_id):
-        """Kopierar frekvensen (och mode) från en plats cell till den andras."""
-        if self.bridge.ptt_active:
-            self._bridge_log("WSJT bridge: frequency copy ignored during transmission")
-            return
-        cells = self._bridge_cells()
-        if src_id not in cells or dst_id not in cells:
-            return
-        (src_key, src_rx), (dst_key, dst_rx) = cells[src_id], cells[dst_id]
-        ok, text = self.bridge.copy_frequency(src_key, src_rx, dst_key, dst_rx)
-        self._bridge_log("WSJT bridge: copy frequency %s > %s: %s%s" % (
-            self._bridge_station_name(src_id), self._bridge_station_name(dst_id),
-            "" if ok else "refused, ", text))
-
-    def _bridge_set(self, key, btn, text=None, bg=None, hover=None):
-        """Sätter text och färg bara när något ändrats (undviker onödiga stilomräkningar)."""
-        state = (text, bg, hover)
-        if self._bridge_btn_cache.get(key) == state:
-            return
-        self._bridge_btn_cache[key] = state
-        if text is not None:
-            btn.setText(text)
-        if bg is not None:
-            btn.setStyleSheet(_btn_qss(bg, hover or bg, th.color("btn_text_on_accent")))
-
-    def _bridge_log(self, text):
-        """Bryggans händelser till tcisync_bridge.log bredvid skriptet (pythonw har ingen konsol)."""
+    def _event_log(self, text):
+        """Styrgränssnittets, Freq-knapparnas och TX-vaktens händelser till tcisync_bridge.log bredvid skriptet (pythonw har ingen konsol)."""
         line = "%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), text)
         self._log(line)
         try:
@@ -956,48 +878,6 @@ class Cockpit(QWidget):
                 f.write(line + "\n")
         except OSError:
             pass
-
-    def _bridge_start(self):
-        cells = self._bridge_cells()
-        if len(cells) < 2:
-            self._bridge_log("WSJT bridge: needs a local radio with two receivers and a remote radio")
-            return
-        if self._bridge_rx not in cells or self._bridge_tx not in cells:
-            self._bridge_rx = self._bridge_tx = "ramnas"
-        try:
-            self.bridge.start()
-        except OSError as e:
-            self._log("WSJT bridge: cannot listen on port %d: %s" % (self.bridge.port, e))
-            return
-        self._bridge_ui_tick()
-
-    def _bridge_stop(self):
-        self.bridge.stop()
-        self._bridge_ui_tick()
-
-    def _bridge_ui_tick(self):
-        """Uppdaterar platsknapparna i synk-stripan, 4 ggr/s."""
-        running = self.bridge.running
-        if running != self._bridge_shown:
-            self._bridge_shown = running
-            self.bridge_frame.setVisible(running)
-        if not running:
-            return
-        dot = th.color("accent_blue_bright") if self.bridge.client_connected \
-            else th.color("text_secondary")
-        if self._bridge_btn_cache.get("dot") != dot:
-            self._bridge_btn_cache["dot"] = dot
-            self.bridge_label.setStyleSheet("color:%s" % dot)
-        colors = {"rx": self._c_green, "tx": BRIDGE_TX_LIVE if self.bridge.ptt_active else self._c_txred,
-                  "both": BRIDGE_TX_LIVE if self.bridge.ptt_active else self._c_orange,
-                  "off": th.color("btn_idle_bg")}
-        for place, b in self.bridge_place_btns.items():
-            role = self._bridge_role(place)
-            self._bridge_set(place, b, "%s %s" % (self._bridge_station_name(place)[:3],
-                                                  BRIDGE_ROLE_TEXT[role]), colors[role])
-        for (src, dst), b in self.bridge_copy_btns.items():
-            self._bridge_set((src, dst), b, "%s>%s" % (self._bridge_station_name(src)[:3],
-                                                       self._bridge_station_name(dst)[:3]))
 
     # ----- TCI-proxy för andra program, t.ex. Log4OM (tci_proxy.py) -------------------
     def _proxy_log(self, text):
@@ -1046,7 +926,7 @@ class Cockpit(QWidget):
         try:
             self.control.start()
         except OSError as e:
-            self._bridge_log("Control interface: cannot listen on port %d: %s" % (self.control.port, e))
+            self._event_log("Control interface: cannot listen on port %d: %s" % (self.control.port, e))
 
     def _control_request(self, req):
         """Anropas på servertråden. Själva åtgärden körs på GUI-tråden (widgetar är inte
@@ -1066,20 +946,6 @@ class Cockpit(QWidget):
         finally:
             done.set()
 
-    def _control_companion(self, place):
-        """Ramnäs RX1 (mottagare 0 på lokala radion): den styr vilken antenn som är inkopplad, medan
-        FT8 går på RX2. Styrgränssnittet håller den på samma frekvens som RX2. Blecket har ingen."""
-        cell = self._bridge_cells().get(place)
-        rx = companion_rx(cell[1]) if place == "ramnas" and cell else None
-        return (cell[0], rx) if rx is not None else None
-
-    def _control_follow_companion(self, place, hz):
-        comp = self._control_companion(place)
-        if comp is None or not hz:
-            return ""
-        ok, _ = self.bridge.set_companion_dial(comp[0], comp[1], hz)
-        return ", RX1 %s" % ("set" if ok else "refused")
-
     def _control_play_macro(self, req):
         """{"cmd": "play_macro", "slot": 1-12, "radio": "<serienummer>", "rx": 0}: makroplatsen
         mot given cell (utan radio/rx: TX-cellen). Svar: kind (cw|voice|stopped|none), seconds."""
@@ -1096,8 +962,6 @@ class Cockpit(QWidget):
             if not match:
                 return {"ok": False, "error": "no radio on TCI port %r" % (port,)}
             radio = match[0]
-        if self.bridge.ptt_active:
-            return {"ok": False, "error": "not during WSJT-X transmission"}
         macros = self.router.macros
         raw = macros[slot - 1]["text"] if 1 <= slot <= len(macros) else ""
         return self._control_send(req, raw, radio, macros, lambda values: self.router.play_slot(
@@ -1142,8 +1006,6 @@ class Cockpit(QWidget):
             if not match:
                 return {"ok": False, "error": "no radio on TCI port %r" % (port,)}
             radio = match[0]
-        if self.bridge.ptt_active:
-            return {"ok": False, "error": "not during WSJT-X transmission"}
         macros = self.router.rtty_macros
         source = text if text is not None else macros[slot - 1]["text"] if 1 <= slot <= len(macros) else ""
         return self._control_send(req, source, radio, macros, lambda values:
@@ -1181,13 +1043,7 @@ class Cockpit(QWidget):
 
     def _control_copy_freq(self, req):
         """{"cmd": "copy_freq", "from": "ramnas", "to": "blecket"}: knapparna Freq."""
-        src, dst = req.get("from"), req.get("to")
-        if self.bridge.ptt_active:
-            return {"ok": False, "error": "not during transmission"}
-        cells = self._bridge_cells()
-        if src == dst or src not in cells or dst not in cells:
-            return {"ok": False, "error": "unknown place"}
-        ok, text = self.bridge.copy_frequency(cells[src][0], cells[src][1], cells[dst][0], cells[dst][1])
+        ok, text = self._copy(req.get("from"), req.get("to"))
         return {"ok": True} if ok else {"ok": False, "error": text}
 
     def _control_macros(self):
@@ -1261,7 +1117,7 @@ class Cockpit(QWidget):
         if load_settings().get("mic_tx") is not True:
             return {"ok": False, "error": "microphone transmission is disabled"}
         if action == "start":
-            if self.bridge.ptt_active or keyer.active:
+            if freq_copy.transmitting(self.station) or keyer.active:
                 return {"ok": False, "error": "already transmitting"}
             if not keyer.start_live(self.router._voice_target()):
                 return {"ok": False, "error": "not allowed to transmit now"}
@@ -1279,25 +1135,21 @@ class Cockpit(QWidget):
         return self.links[radio.key].is_connected
 
     def _control_exec(self, req):
-        """GUI-tråden. status | macros | set_place | set_rx | set_dial | play_macro | play_rtty | stop_macro."""
+        """GUI-tråden. status | macros | play_macro | play_rtty | stop_macro."""
         cmd = req.get("cmd")
         if cmd == "status":
-            comp = self._control_companion("ramnas")
-            return {**tx_cells.status(self.station, self._radio_connected), "ok": True, "version": VERSION, "bridge_running": self.bridge.running,
-                    "client_connected": self.bridge.client_connected, "ptt": self.bridge.ptt_active,
-                    "rx": self._bridge_rx, "tx": self._bridge_tx, "dial_hz": self.bridge.rx_dial(),
-                    "ramnas_rx1_hz": self.bridge.cell_dial(*comp) if comp else None,
-                    "switch_audio_ms": self.bridge.switch_stats(),
+            return {**tx_cells.status(self.station, self._radio_connected), "ok": True, "version": VERSION,
+                    "ptt": freq_copy.transmitting(self.station),
                     "serial": {"cw": self._serial(self.router.macros), "rtty": self._serial(self.router.rtty_macros)},
                     "log_status": self.qso_log.status,
                     "radios": [{"name": r.name, "port": r.port, "connected": self.links[r.key].is_connected}
                                for r in self.station.radios],
-                    "places": sorted(self._bridge_cells()),
+                    "places": sorted(self._place_cells()),
                     "sync": self._control_sync(),
                     "mic_enabled": load_settings().get("mic_tx") is True,
                     "mic_live": self.router.voice_keyer.live}
         if cmd in ("set_tx", "set_ear"):
-            reply = tx_cells.move(self.station, self.router, self.bridge, self._radio_connected, cmd[4:], req)
+            reply = tx_cells.move(self.station, self.router, self._radio_connected, cmd[4:], req)
             if reply["ok"]:
                 self._refresh()
             return reply
@@ -1321,13 +1173,8 @@ class Cockpit(QWidget):
             return self._control_set_setting(req)
         if cmd == "mic":
             return self._control_mic(req)
-        if cmd == "bridge":
-            if self.bridge.ptt_active:
-                return {"ok": False, "error": "not during transmission"}
-            (self._bridge_start if req.get("on") else self._bridge_stop)()
-            return {"ok": self.bridge.running == bool(req.get("on"))}
         if cmd == "reconnect":
-            if self.bridge.ptt_active:
+            if freq_copy.transmitting(self.station):
                 return {"ok": False, "error": "not during transmission"}
             match = [r for r in self.station.radios if r.port == req.get("port")]
             if not match:
@@ -1337,38 +1184,7 @@ class Cockpit(QWidget):
         if cmd == "stop_macro":
             self._macro_stop()
             return {"ok": True}
-        if not self.bridge.running:
-            return {"ok": False, "error": "WSJT bridge is not running"}
-        if self.bridge.ptt_active:
-            return {"ok": False, "error": "not during transmission"}
-        if cmd in ("set_place", "set_rx"):
-            place = req.get("place")
-            if place not in self._bridge_cells():
-                return {"ok": False, "error": "unknown place %r" % (place,)}
-            hz = req.get("hz")
-            if hz is not None and (not isinstance(hz, int) or isinstance(hz, bool)
-                                   or not 100000 <= hz <= 60000000):
-                return {"ok": False, "error": "hz must be an integer between 100000 and 60000000"}
-            # set_place: RX och TX till platsen. set_rx: bara RX, TX-platsen lämnas orörd.
-            self._on_bridge_mode(place, place if cmd == "set_place" else self._bridge_tx)
-            if hz is not None:
-                self.bridge.set_dial(hz)          # nya RX-cellen, direkt efter bytet (ingen kapplöpning mot ekot)
-            note = self._control_follow_companion(place, hz if hz is not None else self.bridge.wsjt_dial())
-            if note or hz is not None:
-                self._bridge_log("Control interface: %s %s%s%s" % (
-                    cmd, place, " %d Hz" % hz if hz is not None else "", note))
-            return {"ok": True, "rx": self._bridge_rx, "tx": self._bridge_tx}
-        if cmd == "set_dial":
-            hz = req.get("hz")
-            if not isinstance(hz, int) or isinstance(hz, bool) or not 100000 <= hz <= 60000000:
-                return {"ok": False, "error": "hz must be an integer between 100000 and 60000000"}
-            ok, text = self.bridge.set_dial(hz)
-            if ok:
-                text += self._control_follow_companion(self._bridge_rx, hz)
-            self._bridge_log("Control interface: set dial %s: %s%s" % (
-                self._bridge_station_name(self._bridge_rx), "" if ok else "refused, ", text))
-            return {"ok": ok, "text": text} if ok else {"ok": False, "error": text}
-        return {"ok": False, "error": "unknown cmd %r" % (cmd,)}
+        return {"ok": False, "error": "unknown command"}
 
     # ----- ontop, synk ----------------------------------------------------------
     def _paint_ontop_btn(self):
@@ -1610,7 +1426,7 @@ class Cockpit(QWidget):
                          ("Receivers...", self._open_receivers),
                          ("View...", self._open_ui_mode_settings),
                          ("Station names...", self._open_station_names),
-                         ("WSJT bridge...", self._open_bridge_settings),
+                         ("Control interface...", self._open_control_settings),
                          ("TCI proxy...", self._open_proxy_settings)):
             menu.addAction(text, cb)
         keys = menu.addAction("F1-F3 macro keys")
@@ -1900,9 +1716,6 @@ class Cockpit(QWidget):
         radio = self._local_radio() if rx is not None else None
         if rx is not None and radio is None:
             self._log("F%d: no local radio" % n)
-            return
-        if (rx is not None or rtty) and self.bridge.ptt_active:
-            self._log("F%d: not during WSJT-X transmission" % n)
             return
         q = self._qso(rx)
         macros = self._window_macros(rx)
@@ -2318,17 +2131,11 @@ class Cockpit(QWidget):
         outer.addLayout(_button_row([("OK", on_ok), ("Cancel", win.reject)]))
         win.show()
 
-    def _open_bridge_settings(self):
-        """WSJT-bron: en lokal TCI-server som WSJT-X ansluter till (TCI Client RX1, localhost:<port>).
-        Platsknapparna i synk-stripan väljer vilken radio som hörs och vilken som sänder. Sparas
-        under wsjt_bridge. Här sätts också portarna och styrgränssnittet för andra program."""
-        win = _dialog(self, "WSJT bridge")
+    def _open_control_settings(self):
+        """Styrgränssnittet för andra program (localhost). Sparas under wsjt_bridge (nyckeln heter som förr)."""
+        win = _dialog(self, "Control interface")
         win.setAttribute(Qt.WA_DeleteOnClose)
         cfg = load_settings().get("wsjt_bridge", {})
-        en = QCheckBox("Enable WSJT bridge")
-        en.setChecked(self.bridge.running)
-        port = QLineEdit(str(self.bridge.port))
-        port.setFixedWidth(80)
         ctl = QCheckBox("Enable control interface (localhost, for other programs)")
         ctl.setChecked(self.control.running)
         cport = QLineEdit(str(self.control.port))
@@ -2336,19 +2143,9 @@ class Cockpit(QWidget):
 
         def on_ok():
             try:
-                p = int(port.text())
-            except ValueError:
-                p = int(cfg.get("port", BRIDGE_DEFAULT_PORT))
-            try:
                 cp = int(cport.text())
             except ValueError:
                 cp = int(cfg.get("control_port", CONTROL_DEFAULT_PORT))
-            want = en.isChecked()
-            if self.bridge.running and (not want or p != self.bridge.port):
-                self._bridge_stop()
-            self.bridge.port = p
-            if want and not self.bridge.running:
-                self._bridge_start()
             want_ctl = ctl.isChecked()
             if self.control.running and (not want_ctl or cp != self.control.port):
                 self.control.stop()
@@ -2357,24 +2154,16 @@ class Cockpit(QWidget):
                 self._control_start()
             d = load_settings()
             saved = d.get("wsjt_bridge", {})
-            saved.update({"enabled": self.bridge.running, "port": p,
-                          "control": self.control.running, "control_port": cp})
+            saved.update({"control": self.control.running, "control_port": cp})
             d["wsjt_bridge"] = saved
             save_settings(d)
             win.accept()
 
         form = QFormLayout()
-        form.addRow("Port", port)
-        form2 = QFormLayout()
-        form2.addRow("Control port", cport)
+        form.addRow("Control port", cport)
         outer = QVBoxLayout(win)
-        outer.addWidget(en)
-        outer.addLayout(form)
-        outer.addWidget(_note("In WSJT-X: Settings > Radio > Rig = TCI Client RX1, network address "
-                              "localhost:<port>. The place buttons in the sync strip choose which "
-                              "radio you hear and which one transmits."))
         outer.addWidget(ctl)
-        outer.addLayout(form2)
+        outer.addLayout(form)
         outer.addLayout(_button_row([("OK", on_ok), ("Cancel", win.reject)]))
         win.show()
 
@@ -2469,7 +2258,7 @@ class Cockpit(QWidget):
         if not self._closed:
             self._closed = True
             self._pump_timer.stop()
-            self._bridge_timer.stop()
+            self._copy_timer.stop()
             self._update_timer.stop()
             self.stop_flag.set()
             self.hotkeys.stop()
@@ -2478,7 +2267,6 @@ class Cockpit(QWidget):
             self.rtty_text.stop()
             self.router.stop()
             self.control.stop()
-            self.bridge.stop()
             self._proxy_stop()
             for link in self.links.values():
                 link.stop()

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""bridge_control.py - styrgränssnitt mot WSJT-bron för andra program på samma dator.
+"""bridge_control.py - styrgränssnitt för andra program på samma dator.
 
 Ett enda ansvar: ta emot JSON-rader över TCP på localhost, skicka varje begäran till en
 `handler(req) -> dict` och skriva tillbaka svaret som en JSON-rad. Ingen TCI-kunskap och ingen
@@ -8,15 +8,13 @@ GUI-kunskap här; handlern (i tcisync.py) avgör vad kommandona betyder och kör
 
 Protokoll (en JSON-rad per begäran och per svar, UTF-8, avslutad med \\n):
     {"cmd": "status"}
-    {"cmd": "set_place", "place": "ramnas" | "blecket"}
-    {"cmd": "set_dial", "hz": 10136000}
     {"cmd": "play_macro", "slot": 1, "radio": "EED05262100884", "rx": 0}   (radio/rx valfria)
     {"cmd": "play_macro", "slot": 1, "port": 40001, "rx": 0}               (radion via TCI-porten)
     {"cmd": "play_rtty", "slot": 1, "port": 40001, "rx": 0}                (RTTY-makro, samma spärrar)
     {"cmd": "macros"}                                                     (etiketter och texter)
     {"cmd": "set_macro", "kind": "cw"|"rtty", "n": 1, "label": "CQ", "text": "CQ CQ"}
     {"cmd": "get_settings"}  {"cmd": "set_setting", "key": "break_in_ms", "value": "400"}
-    {"cmd": "bridge", "on": true}  {"cmd": "reconnect", "port": 40001}
+    {"cmd": "reconnect", "port": 40001}
     {"cmd": "stop_macro"}
     {"cmd": "set_tx", "port": 40001, "rx": 0, "vfo": "a"}                 (flytta TX; nekas under sändning)
     {"cmd": "set_ear", "port": 40001, "rx": 0, "vfo": "a"}                (flytta örat)
