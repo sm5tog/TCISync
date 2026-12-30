@@ -11,6 +11,8 @@ from station import default_station
 
 
 class Link:
+    is_connected = True
+
     def __init__(self):
         self.sent = []
 
@@ -50,6 +52,41 @@ class FreqCopyTest(unittest.TestCase):
         self.assertFalse(self.copy()[0])
         self.station.radios[1].rx[0].trx_on = False
         self.assertFalse(self.copy(src=("remote", 0), dst=("local", 1))[0])
+        self.assertEqual(self.links["remote"].sent + self.links["local"].sent, [])
+
+
+class CopyCellTest(FreqCopyTest):
+    """Drag copy of one VFO (copy_cell): keys are (radio_key, rx, vfo)."""
+
+    def cell(self, src=("local", 1, 1), dst=("remote", 0, 0)):
+        return freq_copy.copy_cell(self.station, self.links, src, dst, lambda *a: self.guarded.append(a))
+
+    def test_vfo_b_to_vfo_a_copies_the_frequency_and_the_mode(self):
+        self.station.radios[1].rx[0].mode = "USB"
+        self.assertEqual(self.cell(), (True, "14027000 Hz"))
+        self.assertEqual(self.links["remote"].sent, ["MODULATION:0,CW;", "VFO:0,0,14027000;"])
+        self.assertEqual(len(self.guarded), 2)
+
+    def test_same_mode_is_not_sent_again(self):
+        self.station.radios[1].rx[0].mode = "CW"
+        self.cell(src=("local", 1, 0))
+        self.assertEqual(self.links["remote"].sent, ["VFO:0,0,14025000;"])
+
+    def test_a_vfo_b_target_follows_in_frequency_only(self):
+        self.assertEqual(self.cell(dst=("remote", 0, 1)), (True, "14027000 Hz"))
+        self.assertEqual(self.links["remote"].sent, ["VFO:0,1,14027000;"])
+
+    def test_refused_while_transmitting_unconnected_unknown_or_into_qo100(self):
+        self.station.radios[1].rx[0].trx_on = True
+        self.assertFalse(self.cell()[0])
+        self.station.radios[1].rx[0].trx_on = False
+        self.links["remote"].is_connected = False
+        self.assertEqual(self.cell(), (False, "target radio is not connected"))
+        self.links["remote"].is_connected = True
+        self.assertFalse(self.cell(src=("remote", 0, 0), dst=("local", 1, 0))[0])      # source frequency unknown
+        self.station.radios[1].rx[0].freq = {0: 2_400_100_000, 1: None}
+        self.assertEqual(self.cell(src=("remote", 0, 0), dst=("local", 1, 0)), (False, "QO-100 is not changed by copying"))
+        self.assertFalse(self.cell(src=("local", 1, 0), dst=("local", 1, 0))[0])
         self.assertEqual(self.links["remote"].sent + self.links["local"].sent, [])
 
 

@@ -29,6 +29,42 @@ def place_cells(station, ramnas_rx):
     return cells
 
 
+QO100_HZ = 1_000_000_000              # at or above this the radio runs the QO-100 transverter band
+
+
+def copy_cell(station, links, src, dst, echo_guard=None):
+    """Drag copy of one VFO to another. src and dst are (radio_key, rx, vfo) with vfo 0 = A and 1 = B, any radio.
+    The target gets the frequency, and the mode too when it is VFO A (the mode belongs to the receiver, so a VFO B
+    target only follows in frequency). Nothing is sent while anything transmits, to a radio that is not connected,
+    or when the copy would move the target to or from the QO-100 band. Returns (ok, text)."""
+    if transmitting(station):
+        return False, "not during transmission"
+    if src == dst:
+        return False, "source and target are the same cell"
+    source = station.by_key(src[0]).rx[src[1]]
+    target = station.by_key(dst[0]).rx[dst[1]]
+    freq = source.freq[src[2]]
+    if freq is None:
+        return False, "source frequency not known yet"
+    link = links.get(dst[0])
+    if link is None or not link.is_connected:
+        return False, "target radio is not connected"
+    freq = int(freq)
+    if dst[2] == 0 and target.freq[0] is not None and (freq >= QO100_HZ) != (target.freq[0] >= QO100_HZ):
+        return False, "QO-100 is not changed by copying"
+
+    def send(name, *args):
+        if echo_guard is not None:
+            echo_guard(dst[0], name, args)          # Sync must not relay the radio's echo back to the source
+        link.send("%s:%s;" % (name, ",".join(args)))
+
+    rx = str(dst[1])
+    if dst[2] == 0 and source.mode and source.mode != target.mode:
+        send("MODULATION", rx, source.mode)
+    send("VFO", rx, str(dst[2]), str(freq))
+    return True, "%d Hz" % freq
+
+
 def transmitting(station):
     return any(rx.trx_on for radio in station.radios for rx in radio.rx)
 

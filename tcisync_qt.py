@@ -43,6 +43,7 @@ from encoder_router import EncoderRouter
 from audio import AudioSwitch
 from sync import Sync
 import freq_copy
+from vfo_drag import VfoDrag
 from bridge_control import ControlServer, DEFAULT_PORT as CONTROL_DEFAULT_PORT
 import tx_cells
 from hotkeys import MacroHotkeys
@@ -125,10 +126,12 @@ class Bus(QObject):
 
 class FreqCell(QWidget):
     """En frekvenscell: yttre ring = öra, inre ring = TX, fyllning = hörs nu. Målas själv."""
+    is_vfo_cell = True       # vfo_drag.py hittar celler under pekaren med detta
 
     def __init__(self, key, owner, font, cell_w, cell_h):
         super().__init__()
         self.key = key
+        self._drop = False
         self.owner = owner
         self.text = fmt_freq(None)
         self._outer = th.color("bg_control")
@@ -165,12 +168,32 @@ class FreqCell(QWidget):
         p.setPen(QColor(th.color("text_freq")))
         p.setFont(self.font())
         p.drawText(self.rect(), Qt.AlignCenter, self.text)
+        if self._drop:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor("#28b487"), 3))
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), M["radius"], M["radius"])
+
+    def set_drop(self, on):
+        """Frame shown while another cell is dragged over this one (vfo_drag.py)."""
+        if on != self._drop:
+            self._drop = on
+            self.update()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.owner._cell_click(self.key, "ear")
+            self.owner._vfo_drag.press(self, event)     # the ear is set on release, unless it became a drag
         elif event.button() == Qt.RightButton:
             self.owner._cell_click(self.key, "tx")
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            self.owner._vfo_drag.move(event)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.owner._vfo_drag.release(event)
         event.accept()
 
     def contextMenuEvent(self, event):
@@ -266,6 +289,7 @@ class Cockpit(QWidget):
         self.events = queue.Queue()
         self.links = {}
         self.cells = {}          # (radio_key, rx_idx, vfo) -> FreqCell
+        self._vfo_drag = VfoDrag(self._drag_copy, lambda key: self._cell_click(key, "ear"))
         self.dots = []           # (QLabel, radio_key) per panel
         self.split_btns = {}     # (radio_key, rx_idx) -> QPushButton (Split + diff)
         self._split_text = {}
@@ -861,6 +885,13 @@ class Cockpit(QWidget):
 
     def _on_copy(self, src, dst):
         self._copy(src, dst)
+
+    def _drag_copy(self, src, dst):
+        """A VFO cell dragged onto another (vfo_drag.py). Keys are (radio_key, rx, vfo)."""
+        ok, text = freq_copy.copy_cell(self.station, self.links, src, dst, self.sync.ignore_echo)
+        self._event_log("Drag copy %s RX%d %s > %s RX%d %s: %s%s" % (
+            src[0], src[1] + 1, "AB"[src[2]], dst[0], dst[1] + 1, "AB"[dst[2]], "" if ok else "refused, ", text))
+        return ok, text
 
     def _copy_ui_tick(self):
         """Knapparnas text följer radionamnen."""
