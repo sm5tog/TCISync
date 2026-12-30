@@ -88,9 +88,9 @@ def line(rx, mode, vfo_hz, cw, rtty):
         listens = cw.rx()
         if listens is None:
             return cw.status()[0], "CW text: %s" % (cw.status()[1] or "waiting")
-        if listens != rx:
-            return "", "CW text: no CW decoder on RX%d (the decoder listens on RX%d)" % (rx + 1, listens + 1)
         text, status = cw.status()
+        if listens != rx:          # the decoder follows the ear, the window follows its own receiver: show the text and say whose it is
+            return text, "CW text from RX%d (follows the ear)%s" % (listens + 1, ": %s" % status if status else "")
         return text, ("CW text: %s" % status) if status else None
     if mode in RTTY_MODES and vfo_hz:
         return rtty.status(rx, int(vfo_hz), mode)

@@ -13,7 +13,7 @@ import sys
 import os
 import json
 
-VERSION = "0.51.0"
+VERSION = "0.51.1"
 HID_RETRY_S = 2.0      # E-Coder reopen interval after a lost connection
 HID_SILENCE_S = 3.0    # no HID report for this long = dead handle
 

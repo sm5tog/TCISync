@@ -22,10 +22,10 @@ class _Rtty:
         return "RTTY %d %d %s" % (rx, vfo_hz, mode), None
 
 
-def test_cw_only_on_the_decoders_receiver():
+def test_cw_text_follows_the_decoder_and_names_its_receiver():
     assert line(1, "cw", 14022000, _Cw(1), _Rtty()) == ("CQ DE SM5K", None)
-    text, status = line(0, "CW", 14022000, _Cw(1), _Rtty())
-    assert text == "" and "RX1" in status and "RX2" in status
+    text, status = line(0, "CW", 14022000, _Cw(1), _Rtty())     # window RX1, decoder on RX2: text shown, source named
+    assert text == "CQ DE SM5K" and "RX2" in status and "ear" in status
 
 
 def test_decoder_not_running():
